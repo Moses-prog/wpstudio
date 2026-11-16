@@ -8,6 +8,7 @@ import time
 import asyncio
 import hmac
 import hashlib
+import re
 import urllib.parse
 from datetime import datetime
 
@@ -678,6 +679,126 @@ def api_update_settings():
         "has_custom_claude_key": bool(refreshed.get("custom_claude_key")),
         "providers": ai_engine.get_provider_availability(refreshed)
     })
+
+
+def _fetch_miniapp_tg_avatar_data(user_id: int) -> str | None:
+    """Fetches small Telegram avatar thumbnail bytes via Bot API without exposing BOT_TOKEN."""
+    bot_token = os.getenv("BOT_TOKEN", "").strip() or BOT_TOKEN
+    if not bot_token or user_id <= 1000000:
+        return None
+    try:
+        photos_res = requests.get(
+            f"https://api.telegram.org/bot{bot_token}/getUserProfilePhotos",
+            params={"user_id": user_id, "limit": 1},
+            timeout=5,
+        )
+        if photos_res.status_code != 200:
+            return None
+        photos = (photos_res.json().get("result") or {}).get("photos") or []
+        if not photos or not photos[0]:
+            return None
+        file_id = photos[0][0].get("file_id")
+        if not file_id:
+            return None
+
+        file_res = requests.get(
+            f"https://api.telegram.org/bot{bot_token}/getFile",
+            params={"file_id": file_id},
+            timeout=5,
+        )
+        if file_res.status_code != 200:
+            return None
+        file_path = (file_res.json().get("result") or {}).get("file_path")
+        if not file_path:
+            return None
+
+        img_res = requests.get(
+            f"https://api.telegram.org/file/bot{bot_token}/{file_path}",
+            timeout=5,
+        )
+        if img_res.status_code != 200:
+            return None
+        raw_bytes = img_res.content or b""
+        if 0 < len(raw_bytes) <= 65536:
+            return f"data:image/jpeg;base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_tg_identity_from_request(user: dict) -> tuple[str, str]:
+    """Resolves verified Telegram username and full display name for Mini App pairing."""
+    tg_username = str(user.get("username") or "Creator").lstrip("@")
+    tg_full_name = tg_username
+    init_data = (
+        request.headers.get("X-Telegram-Init-Data")
+        or request.args.get("init_data")
+        or request.args.get("initData")
+    )
+    if init_data:
+        parsed = verify_telegram_init_data(init_data)
+        if parsed and str(parsed.get("id")) == str(user.get("user_id")):
+            first_name = str(parsed.get("first_name") or "").strip()
+            last_name = str(parsed.get("last_name") or "").strip()
+            parsed_username = str(parsed.get("username") or "").strip().lstrip("@")
+            if parsed_username:
+                tg_username = parsed_username
+            combined_name = f"{first_name} {last_name}".strip()
+            tg_full_name = combined_name or tg_username
+    return tg_username, tg_full_name
+
+
+@app.route('/api/web_link/verify', methods=['POST'])
+def api_web_link_verify():
+    user = get_current_user()
+    if not user:
+        return jsonify({"success": False, "error": "Unauthorized: Telegram authentication required."}), 401
+
+    data = request.get_json(silent=True, force=True) or {}
+    raw_token = str(data.get("token", "")).strip()
+    if raw_token.lower().startswith("/link "):
+        raw_token = raw_token[6:].strip()
+    if not raw_token or len(raw_token) > 40 or not re.match(r"^[A-Za-z0-9_-]{4,36}$", raw_token):
+        return jsonify({"success": False, "error": "Enter a valid pairing code (e.g. WPS-ABCD1234)."}), 400
+
+    user_id = int(user["user_id"])
+    tg_username, tg_full_name = _resolve_tg_identity_from_request(user)
+    tg_avatar_data = _fetch_miniapp_tg_avatar_data(user_id)
+
+    result = database.verify_web_link_token(
+        raw_token,
+        user_id,
+        tg_username,
+        tg_full_name=tg_full_name,
+        tg_avatar_data=tg_avatar_data,
+    )
+
+    if result.get("ok"):
+        return jsonify({
+            "success": True,
+            "credits": result.get("credits", 0),
+            "tier": result.get("tier", "Builder"),
+            "selected_model": result.get("selected_model", "gemini-3.8-flash"),
+            "tg_username": result.get("tg_username", tg_username),
+            "tg_full_name": result.get("tg_full_name", tg_full_name),
+            "message": "Website pairing verified! Return to WP Studio in your browser to finish syncing."
+        })
+
+    reason = result.get("reason")
+    if reason == "expired":
+        err_msg = "That pairing code has expired. Generate a fresh code on the WP Studio website."
+        status_code = 410
+    elif reason == "already_used":
+        err_msg = "That pairing code has already been used. Generate a new one on the website if needed."
+        status_code = 409
+    elif reason == "supabase_unavailable":
+        err_msg = "Cloud sync is temporarily unavailable right now. Try again shortly."
+        status_code = 503
+    else:
+        err_msg = "Pairing code not found. Copy the exact code from WP Studio -> Overview -> Connect Telegram."
+        status_code = 404
+
+    return jsonify({"success": False, "reason": reason, "error": err_msg}), status_code
 
 @app.route('/api/test_key', methods=['POST'])
 def api_test_key():

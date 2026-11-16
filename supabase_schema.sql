@@ -60,3 +60,100 @@ ALTER TABLE public.wp_studio_story_history ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "Allow public read/write to wp_studio_users" ON public.wp_studio_users FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Allow public read/write to wp_studio_jobs" ON public.wp_studio_jobs FOR ALL USING (true) WITH CHECK (true);
 CREATE POLICY "Allow public read/write to wp_studio_story_history" ON public.wp_studio_story_history FOR ALL USING (true) WITH CHECK (true);
+
+-- 6. One-time web <-> Telegram pairing tokens
+CREATE TABLE IF NOT EXISTS public.wp_studio_link_tokens (
+    token TEXT PRIMARY KEY,
+    web_user_id BIGINT NOT NULL,
+    web_email TEXT,
+    tg_user_id BIGINT,
+    tg_username TEXT,
+    tg_full_name TEXT,
+    tg_avatar_data TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at TIMESTAMPTZ NOT NULL,
+    verified_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.wp_studio_link_tokens
+    ADD COLUMN IF NOT EXISTS tg_full_name TEXT,
+    ADD COLUMN IF NOT EXISTS tg_avatar_data TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_wp_studio_link_tokens_web_user
+    ON public.wp_studio_link_tokens (web_user_id, status);
+
+ALTER TABLE public.wp_studio_link_tokens ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'wp_studio_link_tokens'
+          AND policyname = 'Allow service read/write to wp_studio_link_tokens'
+    ) THEN
+        CREATE POLICY "Allow service read/write to wp_studio_link_tokens"
+            ON public.wp_studio_link_tokens
+            FOR ALL
+            USING (true)
+            WITH CHECK (true);
+    END IF;
+END
+$$;
+
+-- 7. Atomic credit adjustment RPC (locks row to prevent Web + Bot double-spend)
+CREATE OR REPLACE FUNCTION public.adjust_wp_studio_credits(
+    p_user_id BIGINT,
+    p_delta INTEGER
+)
+RETURNS TABLE (
+    applied BOOLEAN,
+    new_credits INTEGER,
+    tier TEXT,
+    is_unlimited BOOLEAN
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_user RECORD;
+    v_updated_credits INTEGER;
+    v_updated_tier TEXT;
+BEGIN
+    SELECT u.user_id, u.credits, u.tier
+    INTO v_user
+    FROM public.wp_studio_users u
+    WHERE u.user_id = p_user_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN QUERY SELECT FALSE, 0, NULL::TEXT, FALSE;
+        RETURN;
+    END IF;
+
+    IF p_delta < 0 AND (
+        COALESCE(v_user.credits, 0) >= 999999
+        OR UPPER(TRIM(COALESCE(v_user.tier, ''))) = 'VIP'
+    ) THEN
+        RETURN QUERY SELECT TRUE, v_user.credits, v_user.tier, TRUE;
+        RETURN;
+    END IF;
+
+    IF p_delta < 0 AND COALESCE(v_user.credits, 0) < ABS(p_delta) THEN
+        RETURN QUERY SELECT FALSE, COALESCE(v_user.credits, 0), v_user.tier, FALSE;
+        RETURN;
+    END IF;
+
+    UPDATE public.wp_studio_users
+    SET credits = GREATEST(0, COALESCE(credits, 0) + p_delta),
+        updated_at = now()
+    WHERE user_id = p_user_id
+    RETURNING credits, public.wp_studio_users.tier
+    INTO v_updated_credits, v_updated_tier;
+
+    RETURN QUERY SELECT TRUE, v_updated_credits, v_updated_tier, FALSE;
+END;
+$$;

@@ -1845,6 +1845,10 @@
                 <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2" ry="2"></rect><rect x="9" y="9" width="6" height="6"></rect><line x1="9" y1="1" x2="9" y2="4"></line><line x1="15" y1="1" x2="15" y2="4"></line><line x1="9" y1="20" x2="9" y2="23"></line><line x1="15" y1="20" x2="15" y2="23"></line><line x1="20" y1="9" x2="23" y2="9"></line><line x1="20" y1="14" x2="23" y2="14"></line><line x1="1" y1="9" x2="4" y2="9"></line><line x1="1" y1="14" x2="4" y2="14"></line></svg>
                 <span id="header-model-name">Gemini 3.8</span>
             </div>
+            <div id="badge-web-link" class="badge free" onclick="openWebLinkSettings()" style="cursor:pointer;">
+                <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+                <span id="header-web-link-text">Link Website</span>
+            </div>
             <div id="badge-admin" class="badge danger" onclick="openAdminSuite()" style="display:none; cursor:pointer; background:rgba(255, 69, 58, 0.15); color:var(--danger); border:1px solid rgba(255, 69, 58, 0.35);">
                 <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
                 <span>Studio Admin</span>
@@ -2093,6 +2097,20 @@
             </div>
             <div class="item-right">
                 <span class="chip model" id="chip-model-name">SELECT</span>
+                <svg class="chevron" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+            </div>
+        </div>
+
+        <div class="list-item" onclick="openWebLinkSettings()">
+            <div class="icon-box">
+                <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+            </div>
+            <div class="item-text">
+                <div class="item-title">Connect Website Account</div>
+                <div class="item-subtitle" id="sub-web-link">Paste one-time pairing code from WP Studio browser</div>
+            </div>
+            <div class="item-right">
+                <span class="chip model" id="chip-web-link">LINK</span>
                 <svg class="chevron" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
             </div>
         </div>
@@ -4722,6 +4740,35 @@
             <div class="modal-subtitle">Connect your custom API key for zero-credit unlimited runs</div>
         </div>
         <div class="modal-body">
+            <div class="form-card" id="settings-web-link-card" style="margin-bottom:14px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <div class="form-label" style="margin-bottom:0;">Connect WP Studio Website</div>
+                    <span class="chip model" id="settings-web-link-badge" style="font-size:9px;">PAIRING</span>
+                </div>
+                <div class="form-hint" style="margin-bottom:10px;">
+                    Paste the one-time code from the WP Studio website (e.g. WPS-ABCD1234) so your Telegram credits, tier, and active model take over on the web.
+                </div>
+                <input
+                    id="inp-web-link-token"
+                    type="text"
+                    class="form-input"
+                    placeholder="WPS-XXXXXXXX"
+                    autocomplete="off"
+                    autocapitalize="characters"
+                    style="text-transform:uppercase; font-family:monospace; letter-spacing:0.06em;"
+                >
+                <button
+                    type="button"
+                    id="btn-verify-web-link"
+                    class="btn-submit"
+                    onclick="submitWebLinkToken()"
+                    style="margin-top:8px;"
+                >
+                    Verify &amp; Link Website
+                </button>
+                <div id="web-link-feedback" style="display:none; margin-top:10px; font-size:12px; line-height:1.45; border-radius:10px; padding:10px 12px;"></div>
+            </div>
+
             <!-- Key Banner -->
             <div id="settings-key-banner" class="info-banner" style="display:none;">
                 <svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
@@ -5558,6 +5605,7 @@
                 initGenreOptions();
                 renderAnnouncementBanner();
                 hideInitLoader();
+                handleIncomingWebLinkStartParam();
             } catch (err) {
                 console.error("Init Error:", err);
                 hideInitLoader();
@@ -10709,6 +10757,129 @@
                 }
             } catch (err) {
                 showToast('Error changing model', false);
+            }
+        }
+
+        function openWebLinkSettings(prefillToken = '') {
+            openModal('settings');
+            const inp = document.getElementById('inp-web-link-token');
+            if (inp) {
+                if (prefillToken) inp.value = prefillToken;
+                setTimeout(() => {
+                    document.getElementById('settings-web-link-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    if (!prefillToken) inp.focus();
+                }, 140);
+            }
+        }
+
+        function extractWebLinkStartParam() {
+            try {
+                const rawParam =
+                    window.Telegram?.WebApp?.initDataUnsafe?.start_param ||
+                    new URLSearchParams(window.location.search).get('tgWebAppStartParam') ||
+                    new URLSearchParams(window.location.search).get('startapp') ||
+                    '';
+                const clean = String(rawParam || '').trim();
+                const m = clean.match(/^link_([A-Za-z0-9_-]{4,32})$/i);
+                if (m && m[1]) {
+                    return m[1].toUpperCase();
+                }
+            } catch (e) {}
+            return '';
+        }
+
+        function handleIncomingWebLinkStartParam() {
+            const token = extractWebLinkStartParam();
+            if (!token) return;
+            const guardKey = `wpstudio_linked_start_${token}`;
+            if (sessionStorage.getItem(guardKey)) return;
+            sessionStorage.setItem(guardKey, '1');
+            openWebLinkSettings(token);
+            submitWebLinkToken(true);
+        }
+
+        async function submitWebLinkToken(isAuto = false) {
+            const inp = document.getElementById('inp-web-link-token');
+            const btn = document.getElementById('btn-verify-web-link');
+            const feedback = document.getElementById('web-link-feedback');
+            const badge = document.getElementById('settings-web-link-badge');
+            const dashChip = document.getElementById('chip-web-link');
+
+            const raw = (inp?.value || '').trim().replace(/^\/link\s+/i, '').replace(/^link_/i, '').toUpperCase();
+            if (!raw) {
+                if (feedback) {
+                    feedback.style.display = 'block';
+                    feedback.style.background = 'rgba(255,69,58,0.12)';
+                    feedback.style.border = '1px solid rgba(255,69,58,0.35)';
+                    feedback.style.color = '#ff8a80';
+                    feedback.innerText = 'Paste the pairing code from WP Studio in your browser (e.g. WPS-ABCD1234).';
+                }
+                return;
+            }
+            if (inp) inp.value = raw;
+
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = isAuto ? 'Auto-Verifying...' : 'Verifying...';
+            }
+
+            try {
+                const res = await fetch('/api/web_link/verify', {
+                    method: 'POST',
+                    headers: getHeaders(),
+                    body: JSON.stringify({ token: raw })
+                });
+                const d = await res.json();
+                if (res.ok && d.success) {
+                    if (feedback) {
+                        feedback.style.display = 'block';
+                        feedback.style.background = 'rgba(48,209,88,0.12)';
+                        feedback.style.border = '1px solid rgba(48,209,88,0.35)';
+                        feedback.style.color = '#86efac';
+                        feedback.innerText = d.message || 'Website pairing verified! Return to WP Studio in your browser to finish syncing.';
+                    }
+                    if (badge) {
+                        badge.className = 'chip ready';
+                        badge.innerText = 'VERIFIED';
+                    }
+                    if (dashChip) {
+                        dashChip.className = 'chip ready';
+                        dashChip.innerText = 'LINKED';
+                    }
+                    const headerBadge = document.getElementById('badge-web-link');
+                    const headerText = document.getElementById('header-web-link-text');
+                    if (headerBadge) headerBadge.className = 'badge credits';
+                    if (headerText) headerText.innerText = 'Website Linked';
+                    const sub = document.getElementById('sub-web-link');
+                    if (sub) sub.innerText = 'Pairing verified — check WP Studio in your browser';
+                    showToast('Website pairing verified!');
+                    try { window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('success'); } catch(e){}
+                } else {
+                    const msg = d.error || 'Could not verify pairing code.';
+                    if (feedback) {
+                        feedback.style.display = 'block';
+                        feedback.style.background = 'rgba(255,69,58,0.12)';
+                        feedback.style.border = '1px solid rgba(255,69,58,0.35)';
+                        feedback.style.color = '#ff8a80';
+                        feedback.innerText = msg;
+                    }
+                    showToast(msg, false);
+                    try { window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('error'); } catch(e){}
+                }
+            } catch (err) {
+                if (feedback) {
+                    feedback.style.display = 'block';
+                    feedback.style.background = 'rgba(255,69,58,0.12)';
+                    feedback.style.border = '1px solid rgba(255,69,58,0.35)';
+                    feedback.style.color = '#ff8a80';
+                    feedback.innerText = 'Connection error while verifying code. Try again.';
+                }
+                showToast('Connection error while verifying pairing code', false);
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.innerText = 'Verify & Link Website';
+                }
             }
         }
 

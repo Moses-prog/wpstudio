@@ -5,7 +5,9 @@ import asyncio
 import logging
 import json
 import io
+import base64
 import random
+import re
 
 # Ensure UTF-8 output on Windows console
 if sys.stdout and hasattr(sys.stdout, 'reconfigure'):
@@ -898,8 +900,67 @@ async def main():
     me = await client.get_me()
     logger.info(f"WP Studio Bot started as @{me.username} ({me.id})")
 
+    async def handle_web_link_pairing(event, raw_token: str):
+        user_id = event.sender_id
+        sender = getattr(event, "sender", None)
+        first_name = (getattr(sender, "first_name", None) or "").strip()
+        last_name = (getattr(sender, "last_name", None) or "").strip()
+        username = getattr(sender, "username", None) or first_name or "Creator"
+        tg_full_name = f"{first_name} {last_name}".strip() or username
+
+        tg_avatar_data = None
+        try:
+            avatar_buf = io.BytesIO()
+            downloaded = await client.download_profile_photo(
+                user_id,
+                file=avatar_buf,
+                download_big=False,
+            )
+            if downloaded:
+                raw_bytes = avatar_buf.getvalue()
+                if 0 < len(raw_bytes) <= 65536:
+                    encoded = base64.b64encode(raw_bytes).decode("ascii")
+                    tg_avatar_data = f"data:image/jpeg;base64,{encoded}"
+        except Exception as avatar_err:
+            logger.debug(f"Could not capture Telegram profile photo for {user_id}: {avatar_err}")
+
+        result = database.verify_web_link_token(
+            raw_token,
+            user_id,
+            username,
+            tg_full_name=tg_full_name,
+            tg_avatar_data=tg_avatar_data,
+        )
+        if result.get("ok"):
+            await event.respond(
+                f"✅ **WP Studio Website Pairing Verified!**\n\n"
+                f"• Telegram Account: `@{result.get('tg_username', username)}`\n"
+                f"• Tier: `{result.get('tier', 'Builder')}`\n"
+                f"• Balance: `{result.get('credits', 0)} Credits`\n"
+                f"• Active Model: `{result.get('selected_model', 'gemini-3.8-flash')}`\n\n"
+                f"Return to WP Studio in your browser to finish syncing your account."
+            )
+            return
+
+        reason = result.get("reason")
+        if reason == "expired":
+            msg = "⌛ That pairing code has expired. Generate a fresh code on the WP Studio website and try again."
+        elif reason == "already_used":
+            msg = "⚠️ That pairing code has already been used. Generate a new one on WP Studio if needed."
+        elif reason == "supabase_unavailable":
+            msg = "⚠️ Cloud sync is temporarily offline. Please try again in a moment."
+        else:
+            msg = "❌ Pairing code not found. Copy the exact code from WP Studio -> Overview -> Connect Telegram and try again."
+        await event.respond(msg)
+
     @client.on(events.NewMessage(pattern=r"^/start"))
     async def start_handler(event):
+        raw_text = (getattr(event, "raw_text", None) or event.text or "").strip()
+        link_match = re.match(r"^/start\s+link_([A-Za-z0-9_-]{4,32})\b", raw_text, re.IGNORECASE)
+        if link_match:
+            await handle_web_link_pairing(event, link_match.group(1))
+            return
+
         user_id = event.sender_id
         username = event.sender.username or "Creator"
         user = database.get_user(user_id, username)
@@ -918,6 +979,18 @@ async def main():
             f"Choose a production tool below to start creating:"
         )
         await event.respond(welcome_text, buttons=get_main_keyboard(user))
+
+    @client.on(events.NewMessage(pattern=r"^/link(?:\s+([A-Za-z0-9_-]{4,32}))?\s*$", func=lambda e: True))
+    async def link_handler(event):
+        raw_text = (getattr(event, "raw_text", None) or event.text or "").strip()
+        parts = raw_text.split(None, 1)
+        if len(parts) < 2 or not parts[1].strip():
+            await event.respond(
+                "🔗 **Connect to WP Studio Website**\n\n"
+                "Open WP Studio in your browser, click **Connect Telegram** on your Overview page, then tap the deep link or send `/link YOUR-CODE`."
+            )
+            return
+        await handle_web_link_pairing(event, parts[1].strip())
 
     @client.on(events.NewMessage(pattern=r"^/settings"))
     async def settings_handler(event):

@@ -1152,3 +1152,84 @@ def get_user_ugc_history(user_id: int) -> list:
 # Proprietary AdCraft Pro aliases
 save_adcraft_history = save_ugc_history
 get_user_adcraft_history = get_user_ugc_history
+
+
+def verify_web_link_token(
+    token: str,
+    user_id: int,
+    username: str = None,
+    tg_full_name: str = None,
+    tg_avatar_data: str = None,
+) -> dict:
+    """Verify and claim a one-time website pairing token for an authenticated Telegram user."""
+    clean_token = (token or "").strip().upper()
+    if clean_token.startswith("LINK_"):
+        clean_token = clean_token[5:]
+
+    if not clean_token:
+        return {"ok": False, "reason": "empty_token"}
+
+    if not supabase_client:
+        return {"ok": False, "reason": "supabase_unavailable"}
+
+    tg_user = get_user(user_id, username)
+    if not tg_user:
+        return {"ok": False, "reason": "user_unavailable"}
+
+    try:
+        from datetime import timezone
+
+        res = (
+            supabase_client.table("wp_studio_link_tokens")
+            .select("*")
+            .eq("token", clean_token)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if not rows:
+            return {"ok": False, "reason": "not_found"}
+
+        row = rows[0]
+        if row.get("status") != "pending":
+            return {"ok": False, "reason": "already_used"}
+
+        expires_raw = str(row.get("expires_at") or "").strip()
+        if expires_raw:
+            exp_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) > exp_dt:
+                supabase_client.table("wp_studio_link_tokens").update(
+                    {"status": "expired"}
+                ).eq("token", clean_token).execute()
+                return {"ok": False, "reason": "expired"}
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        clean_username = (username or tg_user.get("username") or "Creator").lstrip("@")
+        clean_full_name = (tg_full_name or clean_username).strip()[:120]
+        payload = {
+            "tg_user_id": int(user_id),
+            "tg_username": clean_username,
+            "tg_full_name": clean_full_name,
+            "status": "verified",
+            "verified_at": now_iso,
+        }
+        if tg_avatar_data and isinstance(tg_avatar_data, str) and tg_avatar_data.startswith("data:image/"):
+            payload["tg_avatar_data"] = tg_avatar_data[:96000]
+
+        supabase_client.table("wp_studio_link_tokens").update(
+            payload
+        ).eq("token", clean_token).eq("status", "pending").execute()
+
+        return {
+            "ok": True,
+            "credits": int(tg_user.get("credits", 0) or 0),
+            "tier": str(tg_user.get("tier") or "Builder"),
+            "selected_model": str(tg_user.get("selected_model") or "gemini-3.8-flash"),
+            "tg_username": clean_username,
+            "tg_full_name": clean_full_name,
+        }
+    except Exception as e:
+        logger.warning(f"Error verifying web link token: {e}")
+        return {"ok": False, "reason": "server_error"}

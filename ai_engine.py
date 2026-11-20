@@ -9,6 +9,7 @@ import httpx
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+import location_grounding
 
 load_dotenv()
 logger = logging.getLogger("WPStudio")
@@ -284,6 +285,13 @@ def generate_ai_completion(
         keys = dict(user_keys)
     elif user_api_key:
         keys = {"custom_gemini_key": user_api_key}
+
+    try:
+        loc_context = location_grounding.build_location_grounding_context(prompt)
+        if loc_context:
+            prompt = f"{prompt}\n\n{loc_context}"
+    except Exception:
+        pass
 
     provider = get_model_provider(preferred_model)
 
@@ -582,7 +590,7 @@ CREATIVE PRODUCTION SPECIFICATIONS:
 - Cultural Anchor: {culture} (Reflect authentic cultural nuance, speech cadence, and settings)
 - Story Delivery & Audio Format: {delivery_format}
 - Length Ceiling: {length_tier} ({target_scenes})
-- Target Timezone: {timezone}
+- Upload Schedule Timezone ONLY (publishing clock — NEVER treat this timezone city as the story setting unless explicitly specified in the concept): {timezone}
 {char_clause}
 CORE ARCHITECTURE REQUIREMENTS:
 1. VISUAL FILTER LOCK:
@@ -994,8 +1002,16 @@ Return strictly structured JSON:
 }}
 """
 
+    loc_note = ""
+    try:
+        loc_note = location_grounding.build_location_grounding_context(f"{story_summary}\n{custom_notes}")
+    except Exception:
+        loc_note = ""
+
     prompt = f"""USER INPUT STORY PREMISE / ROUGH IDEA:
 "{story_summary}"
+
+{loc_note}
 
 Polish this idea into 3 master-level YouTube thumbnail concepts with exhaustive Midjourney prompts according to the creative specifications above."""
 
@@ -1464,7 +1480,7 @@ OUTPUT SCHEMA: Return ONLY valid JSON with this exact structure:
     "visual_filter": "{visual_filter}",
     "locations": [
         {{
-            "name": "Location Name (e.g. Lekki Waterfront Villa - Living Room)",
+            "name": "Location Name (matching verified city/campus geography)",
             "scenes_used": "Scenes 1, 4, 9, 15",
             "unoccupied_reference": "Empty, unoccupied reference view with no people or characters. Wide establishing shot, 24mm lens, [detailed architecture, walls, floor, lighting, props, colors, and atmosphere]. {art_treatment}. No people, no text, no watermarks."
         }}
@@ -2154,6 +2170,15 @@ async def generate_ugc_ad(
     target_name = (product_name or business_name or "Premium Brand").strip()
     target_desc = (product_description or "Quality product designed to solve everyday challenges with maximum efficiency.").strip()
 
+    loc_note = ""
+    try:
+        loc_note = location_grounding.build_location_grounding_context(
+            f"{business_name}\n{product_description}\n{additional_notes}",
+            f"{location} {shoot_location}".strip(),
+        )
+    except Exception:
+        loc_note = ""
+
     prompt_text = (
         f"Generate a complete 6-clip vertical UGC advertising package for:\n"
         f"Mode: {'Product Marketing (Direct E-Commerce)' if is_pm else 'Standard Business Commercial'}\n"
@@ -2174,7 +2199,8 @@ async def generate_ugc_ad(
         f"- Language & Accent: {language_style}\n"
         f"- Include Spoken Dialogue/Narration: {narration}\n"
         f"- Additional Creative Notes: {additional_notes or 'Focus on genuine emotion and high conversion.'}\n\n"
-        f"Produce the full 6-clip vertical UGC commercial package in strict JSON."
+        + (f"{loc_note}\n\n" if loc_note else "")
+        + "Produce the full 6-clip vertical UGC commercial package in strict JSON."
     )
 
     contents = []

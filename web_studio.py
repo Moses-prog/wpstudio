@@ -361,17 +361,16 @@ def is_user_vip(user: dict) -> bool:
 def run_async(coro):
     """Helper to run async coroutines inside sync Flask views safely."""
     try:
-        loop = asyncio.get_event_loop()
+        asyncio.get_running_loop()
+        in_running_loop = True
     except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    
-    if loop.is_running():
+        in_running_loop = False
+
+    if in_running_loop:
         import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(asyncio.run, coro).result()
-    else:
-        return loop.run_until_complete(coro)
+    return asyncio.run(coro)
 
 def get_active_pricing_tiers():
     settings = database.get_system_settings()

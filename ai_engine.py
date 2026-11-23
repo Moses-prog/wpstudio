@@ -286,13 +286,6 @@ def generate_ai_completion(
     elif user_api_key:
         keys = {"custom_gemini_key": user_api_key}
 
-    try:
-        loc_context = location_grounding.build_location_grounding_context(prompt)
-        if loc_context:
-            prompt = f"{prompt}\n\n{loc_context}"
-    except Exception:
-        pass
-
     provider = get_model_provider(preferred_model)
 
     import database
@@ -434,6 +427,25 @@ def generate_ai_completion(
         )
         return response.text
 
+
+async def _lookup_location_note(source_text: str, explicit_location: str = "") -> str:
+    """Resolve user-mentioned real places in a worker thread under a strict timeout."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(location_grounding.build_location_grounding_context, source_text, explicit_location),
+            timeout=7.5,
+        )
+    except Exception:
+        return ""
+
+
+async def _run_ai_completion(**kwargs) -> str:
+    return await asyncio.to_thread(generate_ai_completion, **kwargs)
+
+
+async def _run_gemini_fallback(**kwargs):
+    return await asyncio.to_thread(generate_with_fallback, **kwargs)
+
 async def generate_ten_concepts(source_title: str, source_context: str, culture: str = "Universal", visual_style: str = "Stylised 3D", genre: str = "Action Thriller", lead_character: dict = None, user_api_key: str = None, model_name: str = None, user_keys: dict = None) -> list:
     """
     Step 1 of WP StoryCraft:
@@ -498,9 +510,11 @@ Return JSON matching this exact schema:
 }}
 """
 
-    prompt = f"SOURCE TITLE: {source_title}\n\nSOURCE MATERIAL / TRANSCRIPT CONTEXT:\n{source_context[:6000]}\n\nGenerate exactly 10 distinct, tightly paced viral concepts and select the top recommended one."
+    loc_note = await _lookup_location_note(f"{source_title}\n{source_context[:1500]}")
+    loc_block = f"\n\n{loc_note}" if loc_note else ""
+    prompt = f"SOURCE TITLE: {source_title}\n\nSOURCE MATERIAL / TRANSCRIPT CONTEXT:\n{source_context[:6000]}{loc_block}\n\nGenerate exactly 10 distinct, tightly paced viral concepts and select the top recommended one."
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -712,15 +726,19 @@ Return strictly structured JSON:
 }}
 """
 
+    loc_note = await _lookup_location_note(
+        f"{concept.get('title', '')}\n{concept.get('hook', '')}\n{concept.get('premise', '')}"
+    )
+    loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""SELECTED CONCEPT:
 Title: {concept.get('title')}
 Hook: {concept.get('hook')}
 Premise: {concept.get('premise')}
-Viral Trigger: {concept.get('viral_trigger')}
+Viral Trigger: {concept.get('viral_trigger')}{loc_block}
 
 Generate the complete production package with {target_scenes}."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -812,7 +830,7 @@ Return strictly structured JSON:
             logger.warning(f"Failed to attach image part: {img_err}")
     contents.append(prompt_text)
 
-    response = generate_with_fallback(
+    response = await _run_gemini_fallback(
         client=client,
         preferred_model=model,
         contents=contents if len(contents) > 1 else prompt_text,
@@ -885,7 +903,7 @@ Return strictly structured JSON:
 
     user_prompt = f"Perform forensic biometric and stylistic analysis on this reference image.\nUSER INSTRUCTION: {instruction if instruction else 'Extract full authentic likeness and character continuity markers.'}"
 
-    response = generate_with_fallback(
+    response = await _run_gemini_fallback(
         client=client,
         preferred_model=model,
         contents=[image_part, user_prompt],
@@ -1002,20 +1020,15 @@ Return strictly structured JSON:
 }}
 """
 
-    loc_note = ""
-    try:
-        loc_note = location_grounding.build_location_grounding_context(f"{story_summary}\n{custom_notes}")
-    except Exception:
-        loc_note = ""
+    loc_note = await _lookup_location_note(f"{story_summary}\n{custom_notes}")
+    loc_block = f"\n{loc_note}\n" if loc_note else ""
 
     prompt = f"""USER INPUT STORY PREMISE / ROUGH IDEA:
 "{story_summary}"
-
-{loc_note}
-
+{loc_block}
 Polish this idea into 3 master-level YouTube thumbnail concepts with exhaustive Midjourney prompts according to the creative specifications above."""
 
-    response = generate_with_fallback(
+    response = await _run_gemini_fallback(
         client=client,
         preferred_model=model,
         contents=prompt,
@@ -1253,12 +1266,14 @@ OUTPUT SCHEMA: Return ONLY valid JSON with this exact structure:
 }}
 """
 
+    loc_note = "" if remodel_names else await _lookup_location_note(story_text[:1500])
+    loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""CREATOR'S SOURCE STORY:
-{story_text}
+{story_text}{loc_block}
 
 Adapt and remodel this story into chronological scene-by-scene prompts, full-body character sheet prompts, and recurring location consistency prompts following all rules above."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -1359,7 +1374,7 @@ COMPETITOR CONTENT / PREMISE:
 
 Analyze this source and generate the viral DNA plus 3 distinct remodeled concepts."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -1534,6 +1549,10 @@ OUTPUT SCHEMA: Return ONLY valid JSON with this exact structure:
 }}
 """
 
+    loc_note = await _lookup_location_note(
+        f"{selected_concept.get('title', '')}\n{selected_concept.get('logline', '')}"
+    )
+    loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""SELECTED REMODELED ANGLE:
 Title: {selected_concept.get('title')}
 Angle: {selected_concept.get('angle_badge')}
@@ -1543,11 +1562,11 @@ Twist: {selected_concept.get('twist')}
 Why It Goes Viral: {selected_concept.get('why_it_goes_viral')}
 
 ORIGINAL CONTEXT:
-{source_summary}
+{source_summary}{loc_block}
 
 Write the complete shot-by-shot screenplay, Midjourney visual prompts, video motion prompts, and 3 thumbnail concepts following all instructions above."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -1778,6 +1797,8 @@ You MUST respond with valid JSON ONLY, strictly following this schema:
 }}
 """
 
+    loc_note = await _lookup_location_note(custom_topic) if (topic_mode != "ai_invents" and custom_topic.strip()) else ""
+    loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""GENERATE TOONCRAFT 3D KIDS CARTOON PACKAGE:
 Length Tier: {length_tier} (Generate exactly {target_scenes} scenes, strictly <=15s per cut)
 Character Type: {character_type}
@@ -1788,11 +1809,11 @@ Catchy Songs: {'Yes' if has_songs else 'No'}
 Dance Breaks: {'Yes' if has_dance else 'No'}
 Interactive 4th-Wall Pauses: {'Yes' if has_interactive else 'No'}
 
-{topic_instruction}
+{topic_instruction}{loc_block}
 
 Ensure every scene image prompt uses the tight 3D Pixar CGI formula with subsurface scattering, Octane render, and playful colors. Return valid JSON only."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -1976,6 +1997,8 @@ STRICT JSON OUTPUT FORMAT ONLY:
 }}
 """
 
+    loc_note = await _lookup_location_note(f"{custom_topic}\n{user_perspective}") if (topic_mode == "custom" and custom_topic.strip()) else ""
+    loc_block = f"\n{loc_note}" if loc_note else ""
     prompt = f"""GENERATE PODCAST STUDIO PRODUCTION PACKAGE:
 {topic_spec}
 Host Format: {'Two Hosts (Banter, debate, reaction cutaways)' if is_two_host else 'Single Host (Direct address, camera punch-ins)'}
@@ -1984,11 +2007,11 @@ Studio Archetype: {studio_archetype}
 Aspect Ratio: {aspect_ratio}
 Channel Name: {channel_name}
 Host 1 Identity: {h1_desc} | Accent: {h1_accent}
-{'Host 2 Identity: ' + h2_desc + ' | Accent: ' + h2_accent if is_two_host else ''}
+{'Host 2 Identity: ' + h2_desc + ' | Accent: ' + h2_accent if is_two_host else ''}{loc_block}
 
 Generate exactly 8 to 12 fast-paced multi-camera scenes. Ensure every scene has distinct copy-ready image and video motion prompts. Return valid JSON only."""
 
-    raw_response = generate_ai_completion(
+    raw_response = await _run_ai_completion(
         preferred_model=model,
         system_instruction=system_instruction,
         prompt=prompt,
@@ -2064,7 +2087,7 @@ async def extract_dress_prompt(
             logger.warning(f"Failed to attach image part: {img_err}")
     contents.append(prompt_text)
 
-    response = generate_with_fallback(
+    response = await _run_gemini_fallback(
         client=client,
         preferred_model=model,
         contents=contents if len(contents) > 1 else prompt_text,
@@ -2170,14 +2193,10 @@ async def generate_ugc_ad(
     target_name = (product_name or business_name or "Premium Brand").strip()
     target_desc = (product_description or "Quality product designed to solve everyday challenges with maximum efficiency.").strip()
 
-    loc_note = ""
-    try:
-        loc_note = location_grounding.build_location_grounding_context(
-            f"{business_name}\n{product_description}\n{additional_notes}",
-            f"{location} {shoot_location}".strip(),
-        )
-    except Exception:
-        loc_note = ""
+    loc_note = await _lookup_location_note(
+        f"{business_name}\n{product_description}\n{additional_notes[:800]}",
+        f"{location} {shoot_location}".strip(),
+    )
 
     prompt_text = (
         f"Generate a complete 6-clip vertical UGC advertising package for:\n"
@@ -2226,7 +2245,7 @@ async def generate_ugc_ad(
 
     contents.append(prompt_text)
 
-    response = generate_with_fallback(
+    response = await _run_gemini_fallback(
         client=client,
         preferred_model=model,
         contents=contents if len(contents) > 1 else prompt_text,

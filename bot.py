@@ -1333,7 +1333,10 @@ async def main():
 
             except Exception as e:
                 logger.error(f"Error generating concepts: {e}")
-                await status_msg.edit(f"❌ **Error generating concepts:** `{str(e)}`")
+                try:
+                    await status_msg.edit(f"❌ **Error generating concepts:** `{str(e)[:300]}`")
+                except Exception:
+                    pass
 
         elif data.startswith("select_concept_"):
             idx = int(data.replace("select_concept_", ""))
@@ -1402,29 +1405,43 @@ async def main():
             custom_key = user.get("custom_gemini_key")
 
             await event.edit("🔄 **Generating, please wait...**")
-            concept_res = await ai_engine.generate_ten_concepts(
-                source_title=state["source_title"],
-                source_context=state["transcript"],
-                culture=state["culture"],
-                visual_style=state["style"],
-                genre=state["genre"],
-                lead_character=state.get("locked_lead_data"),
-                user_api_key=custom_key,
-                model_name=model
-            )
-            if isinstance(concept_res, dict):
-                concepts = concept_res.get("concepts", [])
-                state["recommended_concept_id"] = concept_res.get("recommended_concept_id", 1)
-                state["recommendation_reason"] = concept_res.get("recommendation_reason", "")
-            else:
-                concepts = concept_res
-                state["recommended_concept_id"] = 1
-                state["recommendation_reason"] = ""
+            try:
+                concept_res = await ai_engine.generate_ten_concepts(
+                    source_title=state["source_title"],
+                    source_context=state["transcript"],
+                    culture=state["culture"],
+                    visual_style=state["style"],
+                    genre=state["genre"],
+                    lead_character=state.get("locked_lead_data"),
+                    user_api_key=custom_key,
+                    model_name=model
+                )
+                if isinstance(concept_res, dict):
+                    concepts = concept_res.get("concepts", [])
+                    state["recommended_concept_id"] = concept_res.get("recommended_concept_id", 1)
+                    state["recommendation_reason"] = concept_res.get("recommendation_reason", "")
+                else:
+                    concepts = concept_res
+                    state["recommended_concept_id"] = 1
+                    state["recommendation_reason"] = ""
 
-            state["concepts"] = concepts
-            if "job_id" in state:
-                database.update_job_concepts(state["job_id"], json.dumps(concepts))
-            await render_concepts_list(event, state)
+                if not concepts:
+                    await event.edit("❌ **Could not regenerate concepts.** Please try again.", buttons=[[Button.inline("🔙 Main Menu", b"menu_main")]])
+                    return
+
+                state["concepts"] = concepts
+                if "job_id" in state:
+                    database.update_job_concepts(state["job_id"], json.dumps(concepts))
+                await render_concepts_list(event, state)
+            except Exception as regen_err:
+                logger.error(f"Error regenerating concepts: {regen_err}")
+                try:
+                    await event.edit(
+                        f"❌ **Error regenerating concepts:** `{str(regen_err)[:300]}`",
+                        buttons=[[Button.inline("🔙 Back", b"back_to_concepts"), Button.inline("🏠 Main Menu", b"menu_main")]],
+                    )
+                except Exception:
+                    pass
 
         elif data == "action_produce_package":
             state = USER_STATES.get(user_id)
@@ -1561,7 +1578,10 @@ async def main():
 
             except Exception as e:
                 logger.error(f"Error producing package: {e}")
-                await status_msg.edit(f"❌ **Error producing package:** `{str(e)}`")
+                try:
+                    await status_msg.edit(f"❌ **Error producing package:** `{str(e)[:300]}`")
+                except Exception:
+                    pass
 
         # Feature 4: In-Chat Visual Render Preview (Scene Frames & Character Portraits)
         elif data.startswith("sc_render_sc_"):

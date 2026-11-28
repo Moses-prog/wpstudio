@@ -2729,18 +2729,36 @@ def api_render_frame():
     elif aspect == "9:16":
         width, height = 576, 1024
 
+    visual_style = str(data.get("visual_style", "Live-Action 35mm Photo")).strip() or "Live-Action 35mm Photo"
+    lighting = str(data.get("lighting", "Auto · Match Scene Light")).strip() or "Auto · Match Scene Light"
+    culture = str(data.get("culture", "Auto-Detect from Prompt")).strip() or "Auto-Detect from Prompt"
+    enhance_prompt = data.get("enhance_prompt", True) is not False
+
     custom_key = user.get("custom_gemini_key")
+    model_name = user.get("selected_model", ai_engine.DEFAULT_MODEL)
 
     try:
+        refined_prompt = run_async(ai_engine.refine_frame_prompt_async(
+            raw_prompt=prompt,
+            style=visual_style,
+            lighting=lighting,
+            culture=culture,
+            user_api_key=custom_key,
+            model_name=model_name,
+            enhance=enhance_prompt,
+        ))
         img_bytes = run_async(ai_engine.render_visual_frame(
-            prompt=prompt,
+            prompt=refined_prompt,
             width=width,
             height=height,
-            user_api_key=custom_key
+            style=visual_style,
+            culture=culture,
+            user_api_key=custom_key,
         ))
         b64 = base64.b64encode(img_bytes).decode('utf-8')
         return jsonify({
             "success": True,
+            "refined_prompt": refined_prompt,
             "image_data": f"data:image/jpeg;base64,{b64}"
         })
     except ai_engine.RenderCooldownError as cd_err:

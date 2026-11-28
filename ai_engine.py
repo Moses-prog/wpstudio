@@ -446,6 +446,284 @@ async def _run_ai_completion(**kwargs) -> str:
 async def _run_gemini_fallback(**kwargs):
     return await asyncio.to_thread(generate_with_fallback, **kwargs)
 
+
+_CURATED_ACRONYM_EXPANSIONS = [
+    ("Ignatius Ajuru", re.compile(r"\biaue\b", re.IGNORECASE), "Ignatius Ajuru University of Education (IAUE) in Rumuolumeni, Port Harcourt, Nigeria"),
+    ("University of Port Harcourt", re.compile(r"\buniport\b", re.IGNORECASE), "University of Port Harcourt (UNIPORT) in Choba, Port Harcourt, Nigeria"),
+    ("Rivers State University", re.compile(r"\b(?:rsu|rsust)\b", re.IGNORECASE), "Rivers State University in Port Harcourt, Nigeria"),
+    ("University of Lagos", re.compile(r"\bunilag\b", re.IGNORECASE), "University of Lagos (UNILAG) in Akoka, Lagos, Nigeria"),
+]
+
+_NG_PROFILE_RE = re.compile(
+    r"\b(nigeria|nigerian|iaue|ignatius ajuru|uniport|university of port harcourt|rsust|rsu|"
+    r"rivers state university|port harcourt|rumuolumeni|choba|unilag|lagos|abuja|ibadan|enugu|"
+    r"owerri|calabar|benin city|uyo|kano|kaduna|absu|futo|delsu|uniben|unizik|unilorin|unical|"
+    r"lasu|oau|unn|niger delta|keke|danfo|okada|agbada|ankara|naira|japa|fresher|omo|oga|"
+    r"chidi|amara|emeka|ngozi|tunde|chioma|kemi|tade|chidinma|okafor|adebayo)\b",
+    re.IGNORECASE,
+)
+
+
+def _trim_word_boundary(text: str, max_length: int = 765) -> str:
+    clean = (text or "").strip()
+    if len(clean) <= max_length:
+        return clean
+    sliced = clean[:max_length]
+    last_space = sliced.rfind(" ")
+    if last_space > int(max_length * 0.5):
+        sliced = sliced[:last_space]
+    return sliced.rstrip(" ,;-")
+
+
+def detect_cultural_profile(prompt_text: str = "", loc_note: str = "", culture: str = "") -> str:
+    c_low = (culture or "").strip().lower()
+    if c_low and "universal" not in c_low and not c_low.startswith("auto"):
+        if "nigerian" in c_low or "black african" in c_low or ("african" in c_low and "black american" not in c_low):
+            return "african_nigerian"
+        if "black american" in c_low:
+            return "black_american"
+        if "east asian" in c_low or "japanese" in c_low or "korean" in c_low:
+            return "east_asian"
+        if "south asian" in c_low or "indian" in c_low:
+            return "south_asian"
+        if "middle east" in c_low:
+            return "middle_eastern"
+        if "latin" in c_low:
+            return "latin_american"
+        if "white american" in c_low or "british" in c_low or "european" in c_low:
+            return "western_explicit"
+
+    combined = f"{prompt_text or ''} {loc_note or ''}"
+    if _NG_PROFILE_RE.search(combined):
+        return "african_nigerian"
+    if re.search(
+        r"\b(ghana|ghanaian|knust|accra|kumasi|kenya|kenyan|nairobi|uganda|kampala|south africa|johannesburg|cape town|tanzania|cameroon|rwanda|senegal|ethiopia|west african|east african)\b",
+        combined,
+        re.IGNORECASE,
+    ):
+        return "african_general"
+    if re.search(r"\b(tokyo|osaka|kyoto|japan|japanese|seoul|korea|korean|beijing|shanghai|taipei)\b", combined, re.IGNORECASE):
+        return "east_asian"
+    if re.search(r"\b(mumbai|delhi|bangalore|india|indian|lahore|karachi|dhaka)\b", combined, re.IGNORECASE):
+        return "south_asian"
+    return "universal"
+
+
+def is_photographic_style(style: str = "", brief: str = "", engine_slug: str = "") -> bool:
+    if (engine_slug or "").lower() == "tooncraft":
+        return False
+    s_low = (style or "").lower()
+    for token in (
+        "stylis", "styliz", "pixar", "disney", "octane 3d", "ue5", "unreal", "3d",
+        "cartoon", "anime", "manga", "graphic novel", "comic", "sticky", "illustration", "2d", "cyberpunk"
+    ):
+        if token in s_low:
+            return False
+    cleaned_brief = re.sub(
+        r"\b(?:not|no|zero|without|never|avoid)\s+(?:anime|manga|cartoon|2d\s+animated|pixar|3d\s+render|comic|cel[- ]shaded)\b",
+        "",
+        brief or "",
+        flags=re.IGNORECASE,
+    )
+    if re.search(r"\b(anime|manga style|cartoon|2d animated|pixar style|3d render|comic book illustration|cel[- ]shaded)\b", cleaned_brief, re.IGNORECASE):
+        return False
+    return True
+
+
+def build_demographic_visual_directive(prompt_text: str = "", loc_note: str = "", culture: str = "") -> str:
+    profile = detect_cultural_profile(prompt_text, loc_note, culture)
+    if profile == "african_nigerian":
+        return (
+            "- CAST & BACKGROUND CROWD DEMOGRAPHIC LOCK (CRITICAL): This brief/setting belongs to a Nigerian / West African community. "
+            "Every lead character AND EVERY visible background extra (fellow students, passersby, crowd, lecturers, drivers, vendors, classmates, bystanders) "
+            "MUST be explicitly written visually as Black Nigerian / West African people with deep-brown to dark skin tones, authentic natural hair (braids, twists, afro, low fade), "
+            "and realistic local everyday attire — unless the user explicitly requested a foreign visitor. "
+            "NEVER leave words like 'students', 'people', 'passersby', or 'crowd' ethnically unlabelled or image generators will put white Western people in the background!"
+        )
+    if profile == "african_general":
+        return (
+            "- CAST & BACKGROUND CROWD DEMOGRAPHIC LOCK (CRITICAL): Grounded in Africa. Explicitly describe BOTH leads AND ALL visible background extras "
+            "as Black African people with natural dark-to-brown skin tones, authentic hairstyles, and real local dress. NEVER use unqualified 'students' or 'crowd' nouns."
+        )
+    if profile == "black_american":
+        return (
+            "- CAST & BACKGROUND CROWD DEMOGRAPHIC LOCK: Depict lead characters and community background crowds authentically matching a predominantly Black American setting "
+            "with realistic skin tones, varied natural hair/locs/fades, and contemporary everyday style."
+        )
+    if profile in ("east_asian", "south_asian", "middle_eastern", "latin_american"):
+        return f"- CAST & BACKGROUND CROWD DEMOGRAPHIC LOCK: Match lead subjects AND all background extras authentically to the {profile.replace('_', ' ')} setting unless specified otherwise."
+    return (
+        "- FOREGROUND & BACKGROUND DEMOGRAPHIC CONSISTENCY: Explicitly state age, ethnicity/skin tone, hair, and everyday attire for BOTH lead subjects "
+        "AND visible background crowds matching the story's real-world location (never leave background crowds unspecified)."
+    )
+
+
+def build_visual_prompt_charter(style: str = "Human Realistic", brief: str = "", loc_note: str = "", culture: str = "", engine_slug: str = "") -> str:
+    demo = build_demographic_visual_directive(brief, loc_note, culture)
+    if is_photographic_style(style, brief, engine_slug):
+        return (
+            "VISUAL PROMPT QUALITY CHARTER (REAL-WORLD PHOTOGRAPHY):\n"
+            "- Write every image_prompt / visual prompt as a real, unstaged live-action camera photograph with authentic human proportions, "
+            "natural skin pores and tone variations, believable fabric folds, and physically accurate ambient daylight or practical indoor light.\n"
+            "- STRICT POSITIVE-TOKEN PHOTOGRAPHY RULE: NEVER write negative media words like 'anime', 'manga', 'cartoon', 'illustration', 'CGI', or 'sketch' "
+            "— not even phrased as 'not anime', 'no anime', or 'not CGI' — inside image prompts (diffusion encoders read negated tokens literally and output anime!). "
+            "Instead, anchor realism purely with positive camera phrasing ('Unedited candid 35mm DSLR photograph on Canon EOS / Kodak Portra natural color, genuine skin pores, real-world documentary photography').\n"
+            "- NO AI BUZZWORD SOUP: NEVER output '8K', 'hyper-realistic', 'hyperrealistic', 'ultra-detailed', 'masterpiece', 'Unreal Engine', or 'octane render'.\n"
+            "- TRANSLATE NAMES & LOCK EVERY FACE: Spell out concrete physical environment architecture AND repeat complete ethnicity/skin/hair/clothing specs on EVERY lead subject AND EVERY visible background person.\n"
+            f"{demo}"
+        )
+    return (
+        f"VISUAL PROMPT QUALITY CHARTER (STYLIZED LOOK '{style}'):\n"
+        "- Honor the requested stylized look cohesively with clear camera framing, concrete local environment architecture, and zero overlay text.\n"
+        f"{demo}"
+    )
+
+
+def finalize_image_prompt(
+    raw_prompt: str,
+    style: str = "Human Realistic",
+    loc_note: str = "",
+    brief: str = "",
+    culture: str = "Auto",
+    engine_slug: str = "",
+    max_length: int = 765,
+) -> str:
+    prompt = re.sub(r"\s+", " ", (raw_prompt or "")).strip()
+    if not prompt:
+        prompt = "Unedited candid 35mm DSLR photograph, natural architectural light"
+
+    for needle, pattern, replacement in _CURATED_ACRONYM_EXPANSIONS:
+        if needle.lower() not in prompt.lower():
+            prompt = pattern.sub(replacement, prompt)
+
+    photo_mode = is_photographic_style(style, f"{brief} {prompt}", engine_slug)
+    if photo_mode:
+        prompt = re.sub(
+            r",?\s*\b(?:8k|16k|4k\s*uhd|hyper-?realistic|ultra-?realistic|unreal\s*engine(?:\s*5)?|octane\s*render|subsurface\s*scattering(?:\s*\(sss\))?|masterpiece|trending\s+on\s+artstation|award[- ]winning)\b\.?",
+            "",
+            prompt,
+            flags=re.IGNORECASE,
+        )
+        prompt = re.sub(
+            r",?\s*\b(?:not|no|zero|without)\s+(?:anime|manga|cartoon|illustration|illustrated|cgi|3d\s+render|3d\s+cgi|digital\s+painting)\b\.?",
+            "",
+            prompt,
+            flags=re.IGNORECASE,
+        )
+        prompt = re.sub(r"\s+,", ",", re.sub(r"\s+", " ", prompt)).strip()
+
+        if not re.match(r"^(?:unedited|candid|real[- ]world|real[- ]life|unstaged|live[- ]action|documentary|editorial|archival|35mm|50mm|85mm|canon|photograph|photo\b)", prompt, re.IGNORECASE):
+            prompt = f"Unedited candid 35mm DSLR photograph, {prompt}"
+
+    profile = detect_cultural_profile(f"{brief} {prompt}", loc_note, culture)
+    if profile in ("african_nigerian", "african_general"):
+        already_locked = bool(re.search(r"\b(?:black\s+(?:nigerian|african|west african)|dark[- ]?skinned|deep[- ]?brown\s+skin)\b", prompt, re.IGNORECASE))
+        has_people = bool(re.search(r"\b(?:student|students|passersby|crowd|people|lecturer|lecturers|commuters|vendors|bystanders|person|man|woman|boy|girl|friend|friends)\b", prompt, re.IGNORECASE))
+        foreign_explicit = bool(re.search(r"\b(?:white\s+(?:person|people|man|woman|tourists?|visitors?)|caucasian|european\s+tourists?)\b", brief or "", re.IGNORECASE))
+        if has_people and not already_locked and not foreign_explicit:
+            tag = (
+                "Black Nigerian subjects and Black Nigerian background students and passersby with natural dark-brown skin tones"
+                if profile == "african_nigerian"
+                else "Black African subjects and Black African background people with natural dark-brown skin tones"
+            )
+            prompt = f"{prompt.rstrip('. ')}, {tag}"
+        elif (
+            re.search(r"\b(?:fellow|passing|nearby|background|other)\s+(?:students|people|crowd|passersby|commuters)\b", prompt, re.IGNORECASE)
+            and not re.search(r"\b(?:black|nigerian|african)\s+(?:fellow\s+)?(?:students|people|crowd|passersby|commuters)", prompt, re.IGNORECASE)
+            and not foreign_explicit
+        ):
+            prompt = f"{prompt.rstrip('. ')}, all background students and passersby are Black Nigerians in casual local clothes"
+
+    if photo_mode and "skin pores" not in prompt.lower():
+        suffix = ", genuine natural skin pores, unretouched 35mm photography"
+        max_body = max(240, max_length - len(suffix))
+        prompt = _trim_word_boundary(prompt, max_body).rstrip(",. ") + suffix
+
+    return _trim_word_boundary(prompt, max_length)
+
+
+def normalize_story_visual_prompts(
+    data: dict,
+    style: str = "Human Realistic",
+    loc_note: str = "",
+    brief: str = "",
+    culture: str = "Universal",
+    engine_slug: str = "",
+) -> dict:
+    if not isinstance(data, dict):
+        return data
+    scenes = data.get("scenes")
+    if isinstance(scenes, list):
+        for scene in scenes:
+            if isinstance(scene, dict) and scene.get("image_prompt"):
+                scene["image_prompt"] = finalize_image_prompt(
+                    str(scene["image_prompt"]),
+                    style=style,
+                    loc_note=loc_note,
+                    brief=brief,
+                    culture=culture,
+                    engine_slug=engine_slug,
+                    max_length=1000,
+                )
+    return data
+
+
+async def refine_frame_prompt_async(
+    raw_prompt: str,
+    style: str = "Live-Action 35mm Photo",
+    lighting: str = "Auto · Match Scene Light",
+    culture: str = "Auto-Detect from Prompt",
+    user_api_key: str = None,
+    model_name: str = None,
+    enhance: bool = True,
+) -> str:
+    brief = (raw_prompt or "").strip()
+    loc_note = await _lookup_location_note(brief)
+    light_lower = (lighting or "").strip().lower()
+    is_auto_light = not light_lower or light_lower.startswith("auto")
+    combined_raw = ", ".join(p for p in [brief, style, "" if is_auto_light else lighting] if p)
+
+    if enhance:
+        try:
+            model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
+            charter = build_visual_prompt_charter(style=style, brief=brief, loc_note=loc_note, culture=culture, engine_slug="frame_renderer")
+            light_rule = (
+                "Match illumination physically to the scene setting and time of day (e.g., natural morning sunlight outdoors, practical lamps indoors — NEVER apply artificial studio rim light outdoors)."
+                if is_auto_light
+                else f"Requested lighting: {lighting}. Apply smoothly without artificial CGI gloss or overriding outdoor daylight unless dark/evening setting."
+            )
+            system_instruction = (
+                "You are Principal Visual Prompt Architect for direct image diffusion & Google Flow rendering.\n"
+                f"Merge the user's brief, verified local setting cues, camera look ({style}), and lighting into ONE tight, camera-ready 50-to-70-word visual prompt (under 550 characters total, zero text overlays).\n"
+                f"{charter}\n"
+                f"LIGHTING DIRECTION:\n- {light_rule}\n"
+                'Output STRICT valid JSON only:\n{"refined_prompt":"single complete concise camera-ready visual prompt"}'
+            )
+            user_prompt = "\n".join(p for p in [f"RAW PROMPT: {brief}", f"CAMERA / LOOK: {style}", f"CULTURAL SETTING FOCUS: {culture}", loc_note] if p)
+            raw_json = await _run_ai_completion(
+                preferred_model=model,
+                system_instruction=system_instruction,
+                prompt=user_prompt,
+                temperature=0.45,
+                json_mode=True,
+                user_api_key=user_api_key,
+            )
+            parsed = clean_json_loads(raw_json)
+            if isinstance(parsed, dict) and parsed.get("refined_prompt"):
+                combined_raw = str(parsed["refined_prompt"]).strip()
+        except Exception as exc:
+            logger.info(f"Frame prompt refinement fallback cleanly: {exc}")
+
+    return finalize_image_prompt(
+        combined_raw,
+        style=style,
+        loc_note=loc_note,
+        brief=brief,
+        culture=culture,
+        engine_slug="frame_renderer",
+        max_length=765,
+    )
+
 async def generate_ten_concepts(source_title: str, source_context: str, culture: str = "Universal", visual_style: str = "Stylised 3D", genre: str = "Action Thriller", lead_character: dict = None, user_api_key: str = None, model_name: str = None, user_keys: dict = None) -> list:
     """
     Step 1 of WP StoryCraft:
@@ -729,12 +1007,22 @@ Return strictly structured JSON:
     loc_note = await _lookup_location_note(
         f"{concept.get('title', '')}\n{concept.get('hook', '')}\n{concept.get('premise', '')}"
     )
+    concept_brief = f"{concept.get('title', '')} {concept.get('hook', '')} {concept.get('premise', '')}"
+    visual_charter = build_visual_prompt_charter(
+        style=visual_style,
+        brief=concept_brief,
+        loc_note=loc_note,
+        culture=culture,
+        engine_slug="storycraft",
+    )
     loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""SELECTED CONCEPT:
 Title: {concept.get('title')}
 Hook: {concept.get('hook')}
 Premise: {concept.get('premise')}
 Viral Trigger: {concept.get('viral_trigger')}{loc_block}
+
+{visual_charter}
 
 Generate the complete production package with {target_scenes}."""
 
@@ -753,6 +1041,14 @@ Generate the complete production package with {target_scenes}."""
         data["channel_name"] = channel_name or data.get("channel_name", "WP Studio Production")
         if not data.get("youtube_description"):
             data["youtube_description"] = f"{data.get('logline', '')}\n\n{data.get('synopsis', '')}\n\nSubscribe to {data['channel_name']} for more cinematic stories!\n\n" + " ".join(data.get("hashtags", []))
+        data = normalize_story_visual_prompts(
+            data,
+            style=visual_style,
+            loc_note=loc_note,
+            brief=concept_brief,
+            culture=culture,
+            engine_slug="storycraft",
+        )
     return data
 
 async def generate_character_turnaround(character_desc, style="Stylised 3D", reference_image_bytes=None, reference_instruction=None, vision_biometrics=None, user_api_key=None, model_name=None):
@@ -767,38 +1063,44 @@ async def generate_character_turnaround(character_desc, style="Stylised 3D", ref
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
     client = get_client(user_api_key)
 
+    photo_turnaround = is_photographic_style(style, character_desc, "castcraft")
+    loc_note = await _lookup_location_note(character_desc)
+    charter = build_visual_prompt_charter(style=style, brief=character_desc, loc_note=loc_note, engine_slug="castcraft")
+
+    medium_spec = (
+        "Live-action studio DSLR portrait & full-body model sheet photography (Canon EOS / 50mm-85mm optical lens, genuine human skin pores, realistic tailoring drape)"
+        if photo_turnaround
+        else "Stylized 3D CGI / Unreal Engine 5 Metahuman / Pixar-grade stylized 3D shading with soft subsurface scattering (SSS)"
+    )
+
     system_instruction = f"""
-You are the Principal 3D Character Designer & LookDev Lead at WP Studio (specializing in AAA 3D character pipelines, Unreal Engine 5 Metahumans, Pixar/Disney 3D animation, and Hollywood production model sheets).
+You are the Principal Character Designer & LookDev Lead at WP Studio (specializing in authentic live-action studio character sheets and 3D production model sheets).
 
-Your mission is to engineer an EXTREME HIGH-INTELLIGENCE 3D CHARACTER MODEL SHEET & TURNAROUND PROMPT SUITE based on the character description and any attached reference image.
+Your mission is to engineer a complete CHARACTER MODEL SHEET & TURNAROUND PROMPT SUITE based on the character description and any attached reference image.
+{charter}
 
-CORE 9-PANEL TURNAROUND ARCHITECTURE (Based on standard studio model sheets):
-The model sheet must capture the character from every angle across a seamless 3x3 reference grid against a uniform neutral light-grey studio background:
-- Panel 1: [FRONT] Full body standing upright, neutral A-pose/relaxed pose, eye-level angle, 50mm lens.
-- Panel 2: [THREE-QUARTER] Full body standing at 45-degree angle showing depth, silhouette, and posture.
-- Panel 3: [PROFILE] Full body standing at true 90-degree side profile showing posture, skull depth, and heel-to-toe line.
-- Panel 4: [BACK] Full body standing back view showing rear silhouette, spinal posture, and garment drapery.
-- Panel 5: [FRONT CLOSE-UP] Close-up headshot portrait, direct eye contact, neutral focused expression, microscopic facial skin pore texture.
-- Panel 6: [THREE-QUARTER CLOSE-UP] Close-up headshot at 45-degree angle showing cheekbone definition and jawline curvature.
-- Panel 7: [PROFILE CLOSE-UP] True 90-degree side profile headshot showing nose bridge, ear anatomy, and jawline definition.
-- Panel 8: [HAIRSTYLE DETAIL] Extreme close-up of the back of head showing intricate hair braiding/parting/grooming structure.
-- Panel 9: [WARDROBE DETAIL] Close-up of torso/garment construction showing collar, buttons, seams, fabric weave, and tailored details.
+CORE 9-PANEL TURNAROUND ARCHITECTURE:
+- Panel 1: [FRONT] Full body standing upright, relaxed pose, eye-level, 50mm lens.
+- Panel 2: [THREE-QUARTER] Full body standing at 45-degree angle showing depth and silhouette.
+- Panel 3: [PROFILE] Full body standing at true 90-degree side profile.
+- Panel 4: [BACK] Full body standing back view showing rear hair and outfit construction.
+- Panel 5: [FRONT CLOSE-UP] Close-up headshot portrait, direct eye contact, natural expression, genuine skin texture.
+- Panel 6: [THREE-QUARTER CLOSE-UP] Close-up headshot at 45-degree angle showing cheekbones and jawline.
+- Panel 7: [PROFILE CLOSE-UP] True 90-degree side profile headshot showing nose bridge and ear anatomy.
+- Panel 8: [HAIRSTYLE DETAIL] Macro close-up of back of head showing hair braiding/parting/grooming structure.
+- Panel 9: [WARDROBE DETAIL] Close-up of torso/garment construction showing collar, seams, and fabric weave.
 
-HIGH-INTELLIGENCE 3D ENGINE TOKENS TO MANDATE:
-- 3D Style: Stylized 3D CGI / Unreal Engine 5 Metahuman / Pixar-grade stylized 3D.
-- Shading & Subsurface Scattering (SSS): Soft translucent skin shader with subsurface light scattering along ear rims and nose.
-- Lighting: Professional multi-point studio lighting, soft key light, gentle ambient occlusion, subtle crisp rim light separating subject from background.
-- Garment Engineering: Explicit fabric textures (woven cotton, knife-pleated wool, silk ribbons, polished leather shoes).
-- Grid Layout Anchor: "3x3 character model sheet, 9-panel reference grid layout, multiple angles of the same character... --ar 9:16".
-- Continuity & Negative Anchors: "identical facial proportions across all panels, zero morphological drift, uniform neutral studio grey background, clean symmetrical line-up, no text, no watermarks, no distortion."
-- Reference Fidelity: If biometric anchors or a reference photo are provided, strictly match the craniofacial landmarks, skin undertones, and hair architecture.
+RENDER MEDIUM SPECIFICATION:
+- Medium: {medium_spec}.
+- Lighting: Clean soft key light on uniform neutral light-grey studio cyclorama backdrop.
+- Reference Fidelity: Strictly match craniofacial landmarks, ethnic heritage, skin undertones, and hair texture.
 
 Return strictly structured JSON:
 {{
     "character_name": "Character Name",
-    "visual_style": "{style} / Unreal Engine 5 3D Render",
-    "consistency_bible": "Exhaustive trait breakdown: head-to-body ratio, skin tone hex, eye details, facial landmarks, exact hairstyle architecture, and complete garment/footwear construction.",
-    "master_9panel_sheet_prompt": "Master 9-panel 3x3 character model sheet prompt ready for Midjourney v6 / Flux.1 / Google Flow: 'Character model sheet, turnaround reference sheet, 3x3 grid layout, 9 distinct panels of the same character: [1] FRONT full body, [2] THREE-QUARTER full body, [3] PROFILE 90-degree full body, [4] BACK full body, [5] FRONT CLOSE-UP headshot, [6] THREE-QUARTER CLOSE-UP headshot, [7] PROFILE CLOSE-UP headshot, [8] HAIRSTYLE DETAIL back view, [9] WARDROBE DETAIL torso close-up. [Deep anatomical & wardrobe details]. Uniform neutral light grey studio background, soft cinematic studio lighting, subsurface scattering SSS, 3D CGI stylized animation, Unreal Engine 5 render, 8k resolution, identical character continuity across all panels --ar 9:16'",
+    "visual_style": "{style}",
+    "consistency_bible": "Exhaustive trait breakdown: ethnic heritage, skin undertones, eye details, facial landmarks, exact hairstyle architecture, and complete garment/footwear construction.",
+    "master_9panel_sheet_prompt": "3x3 grid layout character turnaround sheet on uniform neutral grey studio backdrop with all 9 views of the same character matching {medium_spec}, zero text",
     "angle_prompts": {{
         "front_full_body": "Detailed individual prompt for Panel 1",
         "three_quarter_full_body": "Detailed individual prompt for Panel 2",
@@ -810,12 +1112,14 @@ Return strictly structured JSON:
         "hairstyle_detail": "Detailed individual prompt for Panel 8",
         "wardrobe_detail": "Detailed individual prompt for Panel 9"
     }},
-    "action_prompt": "Cinematic dynamic 3D action shot prompt showing the character in motion within a rich 3D environment",
-    "recommended_midjourney_params": "--ar 9:16 --v 6.1 --stylize 250"
+    "action_prompt": "Natural dynamic environmental shot showing the character in authentic local surroundings",
+    "recommended_midjourney_params": "--ar 9:16 --v 6.1"
 }}
 """
 
-    prompt_text = f"Design an extreme high-intelligence 9-panel 3D character turnaround model sheet for:\n{character_desc}"
+    prompt_text = f"Design a 9-panel character turnaround model sheet for:\n{character_desc}"
+    if loc_note:
+        prompt_text += f"\n\n{loc_note}"
     if reference_instruction:
         prompt_text += f"\n\nUSER REFERENCE INSTRUCTION: {reference_instruction}"
     if vision_biometrics:
@@ -1021,12 +1325,20 @@ Return strictly structured JSON:
 """
 
     loc_note = await _lookup_location_note(f"{story_summary}\n{custom_notes}")
+    visual_charter = build_visual_prompt_charter(
+        style=thumbnail_style,
+        brief=f"{story_summary} {custom_notes}",
+        loc_note=loc_note,
+        engine_slug="thumbnail_lab",
+    )
     loc_block = f"\n{loc_note}\n" if loc_note else ""
 
     prompt = f"""USER INPUT STORY PREMISE / ROUGH IDEA:
 "{story_summary}"
 {loc_block}
-Polish this idea into 3 master-level YouTube thumbnail concepts with exhaustive Midjourney prompts according to the creative specifications above."""
+{visual_charter}
+
+Polish this idea into 3 master-level YouTube thumbnail concepts with exhaustive image prompts according to the creative specifications above."""
 
     response = await _run_gemini_fallback(
         client=client,
@@ -1046,31 +1358,57 @@ class RenderCooldownError(Exception):
         self.remaining_seconds = remaining_seconds
         super().__init__(f"Visual engine cooldown: {remaining_seconds}s remaining.")
 
-async def render_visual_frame(prompt: str, width: int = 1024, height: int = 576, seed: int = None, user_api_key: str = None) -> bytes:
+async def render_visual_frame(
+    prompt: str,
+    width: int = 1024,
+    height: int = 576,
+    seed: int = None,
+    user_api_key: str = None,
+    style: str = "Human Realistic",
+    culture: str = "Auto",
+    model: str = "flux",
+) -> bytes:
     """
-    Renders an in-chat visual preview frame using Flux.1 / fast cloud generation.
-    Returns raw image bytes (JPEG). Automatically waits & retries if cooldown is short.
+    Renders an in-chat visual preview frame using Flux cloud generation (not Turbo anime default).
+    Enforces location/demographic grounding and pure positive camera tokens before calling Pollinations.
     """
-    clean_p = prompt
+    clean_p = prompt or ""
     for neg_phrase in [
         "No captions, subtitles, slogans, watermarks, written dialogue, cropped legs, or floating text.",
         "No music, instrumentals, ambient audio, or sound effects.",
         "No captions, subtitles, text, slogans, watermarks, or written dialogue."
     ]:
         clean_p = clean_p.replace(neg_phrase, "")
-    clean_p = clean_p.strip()
 
-    encoded = urllib.parse.quote(clean_p[:800])
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&model=turbo&nologo=true"
+    clean_p = finalize_image_prompt(
+        clean_p.strip(),
+        style=style,
+        brief=clean_p,
+        culture=culture,
+        max_length=765,
+    )
+
+    model_name = (model or "flux").strip() or "flux"
+    encoded = urllib.parse.quote(_trim_word_boundary(clean_p, 780))
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&model={model_name}&nologo=true&enhance=false"
     if seed:
         url += f"&seed={seed}"
+
+    if is_photographic_style(style, clean_p):
+        neg_prompt = "anime, manga, cartoon, 2d illustration, cel shaded, comic, 3d cgi render, plastic skin, digital painting"
+        url += f"&negative_prompt={urllib.parse.quote(neg_prompt)}"
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     }
-    pollen_key = user_api_key or os.getenv("POLLEN_API_KEY", "")
-    if pollen_key and pollen_key.strip():
-        headers["Authorization"] = f"Bearer {pollen_key.strip()}"
+    raw_token = (user_api_key or "").strip()
+    # Never forward Gemini API keys (AIza...) to Pollinations
+    if raw_token and not raw_token.startswith("AIza"):
+        pollen_key = raw_token
+    else:
+        pollen_key = os.getenv("POLLEN_API_KEY", "").strip()
+    if pollen_key:
+        headers["Authorization"] = f"Bearer {pollen_key}"
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         resp = await client.get(url, headers=headers)
@@ -1137,10 +1475,12 @@ async def adapt_story_to_scenes(
     filter_treatment = filter_map.get(cinematic_filter, filter_map["Default"])
 
     # Art style definitions
-    if "3D" in art_style or "Animated" in art_style:
+    if "3D" in art_style or "Animated" in art_style or "Pixar" in art_style:
         art_treatment = "Pixar / Disney 3D high-end animation style, expressive stylized 3D character design, soft subsurface scattering (SSS), vibrant animated feature color palette, Octane 3D render."
+    elif "Anime" in art_style or "Manga" in art_style:
+        art_treatment = "High-detail cinematic anime feature art style, expressive linework and lighting."
     else:
-        art_treatment = "8K hyper-detailed cinematic movie still, shot on ARRI Alexa 35mm, real human skin pores, photorealistic textures, photorealistic studio lighting."
+        art_treatment = "Unedited candid 35mm DSLR cinema still shot on Canon EOS / ARRI Alexa, genuine human skin pores, physically natural ambient daylight or practical lighting, real-world documentary photography."
 
     # Voice flavor
     if "African" in voice_accent or "Nigerian" in voice_accent:
@@ -1267,9 +1607,18 @@ OUTPUT SCHEMA: Return ONLY valid JSON with this exact structure:
 """
 
     loc_note = "" if remodel_names else await _lookup_location_note(story_text[:1500])
+    visual_charter = build_visual_prompt_charter(
+        style=art_style,
+        brief=story_text[:1500],
+        loc_note=loc_note,
+        culture=voice_accent,
+        engine_slug="story_adapter",
+    )
     loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""CREATOR'S SOURCE STORY:
 {story_text}{loc_block}
+
+{visual_charter}
 
 Adapt and remodel this story into chronological scene-by-scene prompts, full-body character sheet prompts, and recurring location consistency prompts following all rules above."""
 
@@ -1284,6 +1633,15 @@ Adapt and remodel this story into chronological scene-by-scene prompts, full-bod
     )
 
     data = clean_json_loads(raw_response)
+    if isinstance(data, dict):
+        data = normalize_story_visual_prompts(
+            data,
+            style=art_style,
+            loc_note=loc_note,
+            brief=story_text[:1500],
+            culture=voice_accent,
+            engine_slug="story_adapter",
+        )
     return data
 
 
@@ -1419,10 +1777,12 @@ async def generate_remodeled_production_package(
     filter_treatment = filter_map.get(visual_filter, filter_map["Default"])
 
     # Art style definitions
-    if "3D" in art_style or "Animated" in art_style:
+    if "3D" in art_style or "Animated" in art_style or "Pixar" in art_style:
         art_treatment = "Pixar / Disney 3D high-end animation style, expressive stylized 3D character design, soft subsurface scattering (SSS), vibrant animated feature color palette, Octane 3D render."
+    elif "Anime" in art_style or "Manga" in art_style:
+        art_treatment = "High-detail cinematic anime feature art style, expressive linework and lighting."
     else:
-        art_treatment = "8K hyper-detailed cinematic movie still, shot on ARRI Alexa 35mm, real human skin pores, photorealistic textures, photorealistic studio lighting."
+        art_treatment = "Unedited candid 35mm DSLR cinema still shot on Canon EOS / ARRI Alexa, genuine human skin pores, physically natural ambient daylight or practical lighting, real-world documentary photography."
 
     # Voice flavor
     if "African" in culture or "Nigerian" in culture:
@@ -1552,6 +1912,14 @@ OUTPUT SCHEMA: Return ONLY valid JSON with this exact structure:
     loc_note = await _lookup_location_note(
         f"{selected_concept.get('title', '')}\n{selected_concept.get('logline', '')}"
     )
+    concept_brief = f"{selected_concept.get('title', '')} {selected_concept.get('logline', '')} {source_summary[:600]}"
+    visual_charter = build_visual_prompt_charter(
+        style=art_style,
+        brief=concept_brief,
+        loc_note=loc_note,
+        culture=culture,
+        engine_slug="remixcraft",
+    )
     loc_block = f"\n\n{loc_note}" if loc_note else ""
     prompt = f"""SELECTED REMODELED ANGLE:
 Title: {selected_concept.get('title')}
@@ -1564,7 +1932,9 @@ Why It Goes Viral: {selected_concept.get('why_it_goes_viral')}
 ORIGINAL CONTEXT:
 {source_summary}{loc_block}
 
-Write the complete shot-by-shot screenplay, Midjourney visual prompts, video motion prompts, and 3 thumbnail concepts following all instructions above."""
+{visual_charter}
+
+Write the complete shot-by-shot screenplay, visual prompts, video motion prompts, and 3 thumbnail concepts following all instructions above."""
 
     raw_response = await _run_ai_completion(
         preferred_model=model,
@@ -1577,6 +1947,15 @@ Write the complete shot-by-shot screenplay, Midjourney visual prompts, video mot
     )
 
     data = clean_json_loads(raw_response)
+    if isinstance(data, dict):
+        data = normalize_story_visual_prompts(
+            data,
+            style=art_style,
+            loc_note=loc_note,
+            brief=concept_brief,
+            culture=culture,
+            engine_slug="remixcraft",
+        )
     return data
 
 
@@ -1998,6 +2377,13 @@ STRICT JSON OUTPUT FORMAT ONLY:
 """
 
     loc_note = await _lookup_location_note(f"{custom_topic}\n{user_perspective}") if (topic_mode == "custom" and custom_topic.strip()) else ""
+    visual_charter = build_visual_prompt_charter(
+        style=visual_style,
+        brief=f"{custom_topic} {user_perspective}",
+        loc_note=loc_note,
+        culture=h1_accent,
+        engine_slug="podcast",
+    )
     loc_block = f"\n{loc_note}" if loc_note else ""
     prompt = f"""GENERATE PODCAST STUDIO PRODUCTION PACKAGE:
 {topic_spec}
@@ -2008,6 +2394,8 @@ Aspect Ratio: {aspect_ratio}
 Channel Name: {channel_name}
 Host 1 Identity: {h1_desc} | Accent: {h1_accent}
 {'Host 2 Identity: ' + h2_desc + ' | Accent: ' + h2_accent if is_two_host else ''}{loc_block}
+
+{visual_charter}
 
 Generate exactly 8 to 12 fast-paced multi-camera scenes. Ensure every scene has distinct copy-ready image and video motion prompts. Return valid JSON only."""
 
@@ -2197,6 +2585,13 @@ async def generate_ugc_ad(
         f"{business_name}\n{product_description}\n{additional_notes[:800]}",
         f"{location} {shoot_location}".strip(),
     )
+    visual_charter = build_visual_prompt_charter(
+        style="Human Realistic",
+        brief=f"{business_name} {product_description} {location} {shoot_location}",
+        loc_note=loc_note,
+        culture=language_style,
+        engine_slug="adcraft",
+    )
 
     prompt_text = (
         f"Generate a complete 6-clip vertical UGC advertising package for:\n"
@@ -2219,6 +2614,7 @@ async def generate_ugc_ad(
         f"- Include Spoken Dialogue/Narration: {narration}\n"
         f"- Additional Creative Notes: {additional_notes or 'Focus on genuine emotion and high conversion.'}\n\n"
         + (f"{loc_note}\n\n" if loc_note else "")
+        + f"{visual_charter}\n\n"
         + "Produce the full 6-clip vertical UGC commercial package in strict JSON."
     )
 

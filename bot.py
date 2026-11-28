@@ -1621,11 +1621,21 @@ async def main():
                 image_prompt = target_scene.get("image_prompt", "")
                 scene_title = target_scene.get("scene_title", f"Scene {scene_num}")
                 story_title = story_data.get("title", "Story Blueprint")
+                story_style = job.get("style") or story_data.get("visual_style") or "Human Realistic"
+                story_culture = job.get("culture") or "Auto"
                 lead_name = story_data.get("characters", [{}])[0].get("name", "Protagonist") if story_data.get("characters") else "Lead Cast"
 
                 seed = random.randint(10000, 999999)
                 custom_key = user.get("custom_gemini_key")
-                img_bytes = await ai_engine.render_visual_frame(image_prompt, width=1024, height=576, seed=seed, user_api_key=custom_key)
+                img_bytes = await ai_engine.render_visual_frame(
+                    image_prompt,
+                    width=1024,
+                    height=576,
+                    seed=seed,
+                    user_api_key=custom_key,
+                    style=story_style,
+                    culture=story_culture,
+                )
 
                 caption = (
                     f"🎬 **Scene {scene_num}: {scene_title} — Visual Render Preview**\n"
@@ -1733,16 +1743,31 @@ async def main():
                 c_expr = char.get("expression", "Confident")
                 c_style = char.get("art_style", "Realistic")
 
-                portrait_prompt = (
-                    f"Close-up cinematic 3D portrait headshot of {c_name}, {c_age} year old {c_gender}, "
-                    f"{c_cpx} complexion skin tone with realistic subsurface scattering skin pores, "
-                    f"{c_nose} nose, {c_hair} ({c_hair_col}) hairstyle, {c_expr} expression, "
-                    f"wearing {c_outfit}, studio rim lighting, neutral studio background, sharp focus, 8k resolution, {c_style} masterpiece"
-                )
+                if ai_engine.is_photographic_style(c_style, "", "castcraft"):
+                    portrait_prompt = (
+                        f"Unedited 85mm DSLR studio headshot portrait of {c_name}, {c_age} year old {c_gender}, "
+                        f"{c_cpx} complexion skin tone with genuine natural skin pores, "
+                        f"{c_nose} nose, {c_hair} ({c_hair_col}) hairstyle, {c_expr} expression, "
+                        f"wearing {c_outfit}, soft directional studio key light, neutral grey seamless backdrop"
+                    )
+                else:
+                    portrait_prompt = (
+                        f"Close-up stylized {c_style} portrait headshot of {c_name}, {c_age} year old {c_gender}, "
+                        f"{c_cpx} complexion skin tone with soft stylized shading, "
+                        f"{c_nose} nose, {c_hair} ({c_hair_col}) hairstyle, {c_expr} expression, "
+                        f"wearing {c_outfit}, neutral grey studio backdrop"
+                    )
 
                 seed = random.randint(10000, 999999)
                 custom_key = user.get("custom_gemini_key")
-                img_bytes = await ai_engine.render_visual_frame(portrait_prompt, width=768, height=768, seed=seed, user_api_key=custom_key)
+                img_bytes = await ai_engine.render_visual_frame(
+                    portrait_prompt,
+                    width=768,
+                    height=768,
+                    seed=seed,
+                    user_api_key=custom_key,
+                    style=c_style,
+                )
 
                 caption = (
                     f"🎭 **CastLock 3D Visual Render Preview: {c_name}**\n"

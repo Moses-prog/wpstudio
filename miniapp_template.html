@@ -4685,17 +4685,59 @@
         <div class="modal-body">
             <div class="form-card">
                 <div class="form-label">Visual Scene Prompt</div>
-                <div class="form-hint">Include lighting, camera framing, subject pose, and atmosphere details.</div>
-                <textarea id="render-prompt" class="form-input" placeholder="Cinematic wide angle, 35mm lens, golden hour sunlight hitting the glass skyscrapers of Lagos as a sports car speeds down the bridge..."></textarea>
+                <div class="form-hint">Include lighting, camera framing, subject pose, and local setting details.</div>
+                <textarea id="render-prompt" class="form-input" placeholder="A student standing at IAUE main gate in morning light with fellow students walking past on campus..."></textarea>
                 
-                <div style="margin-top:8px;">
-                    <div class="form-label" style="font-size:10px;">Aspect Ratio</div>
-                    <select id="render-aspect" class="form-input">
-                        <option value="16:9">16:9 Widescreen (YouTube Longform)</option>
-                        <option value="9:16">9:16 Vertical (Shorts & Reels)</option>
-                        <option value="1:1">1:1 Square (Feed & Profile)</option>
-                    </select>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+                    <div>
+                        <div class="form-label" style="font-size:10px;">Aspect Ratio</div>
+                        <select id="render-aspect" class="form-input">
+                            <option value="16:9">16:9 Widescreen</option>
+                            <option value="9:16">9:16 Vertical (Shorts)</option>
+                            <option value="1:1">1:1 Square</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div class="form-label" style="font-size:10px;">Camera / Look</div>
+                        <select id="render-style" class="form-input">
+                            <option value="Live-Action 35mm Photo">Live-Action 35mm Photo</option>
+                            <option value="Cinematic ARRI 35mm Live-Action">Cinematic ARRI 35mm</option>
+                            <option value="Documentary Candid Photo">Documentary Candid</option>
+                            <option value="85mm Editorial Film Portrait">85mm Editorial Portrait</option>
+                            <option value="Pixar / Octane 3D (Stylized)">Pixar / 3D (Stylized)</option>
+                        </select>
+                    </div>
                 </div>
+
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px;">
+                    <div>
+                        <div class="form-label" style="font-size:10px;">Lighting</div>
+                        <select id="render-lighting" class="form-input">
+                            <option value="Auto · Match Scene Light">Auto · Match Scene Light</option>
+                            <option value="Natural Outdoor Daylight">Natural Outdoor Daylight</option>
+                            <option value="Golden Hour Backlight">Golden Hour Backlight</option>
+                            <option value="Soft Box Butterfly Fill">Soft Studio Fill</option>
+                            <option value="Dramatic Studio Rim Light">Dramatic Studio Rim</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div class="form-label" style="font-size:10px;">Setting &amp; Crowd Focus</div>
+                        <select id="render-culture" class="form-input">
+                            <option value="Auto-Detect from Prompt">Auto-Detect from Prompt</option>
+                            <option value="African / Nigerian">African / Nigerian</option>
+                            <option value="Modern US">Modern US</option>
+                            <option value="British / European">British / European</option>
+                            <option value="East Asian">East Asian</option>
+                            <option value="South Asian">South Asian</option>
+                            <option value="Universal">Universal</option>
+                        </select>
+                    </div>
+                </div>
+
+                <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-size:11px; color:var(--text-secondary); cursor:pointer;">
+                    <input type="checkbox" id="render-enhance" checked>
+                    <span>Smart Prompt Refine (Auto-ground local setting &amp; crowd realism)</span>
+                </label>
 
                 <button id="btn-submit-render" class="btn-submit" onclick="submitRenderFrame()">
                     <svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg>
@@ -4707,6 +4749,10 @@
                 <div class="form-label">Rendered Frame</div>
                 <div style="border-radius:8px; overflow:hidden; border:1px solid var(--border-color); margin-bottom:10px;">
                     <img id="render-img-preview" src="" alt="Render" style="width:100%; height:auto; display:block;">
+                </div>
+                <div id="render-refined-box" style="display:none; background:rgba(0,0,0,0.45); border:1px solid var(--border-color); border-radius:8px; padding:10px; margin-bottom:10px;">
+                    <div style="font-size:10px; text-transform:uppercase; letter-spacing:0.06em; color:var(--text-muted); margin-bottom:4px;">Refined Camera Prompt Used</div>
+                    <div id="render-refined-text" style="font-size:11px; line-height:1.5; color:var(--text-secondary); word-break:break-word;"></div>
                 </div>
                 <div style="display:flex; flex-direction:column; gap:8px;">
                     <button type="button" id="btn-render-send-chat" onclick="sendRenderedFrameToTelegram()" class="btn-submit" style="background:#2563eb; width:100%; justify-content:center;">
@@ -10574,7 +10620,11 @@
 
             const payload = {
                 prompt: prompt,
-                aspect_ratio: document.getElementById('render-aspect').value
+                aspect_ratio: document.getElementById('render-aspect').value,
+                visual_style: document.getElementById('render-style')?.value || 'Live-Action 35mm Photo',
+                lighting: document.getElementById('render-lighting')?.value || 'Auto · Match Scene Light',
+                culture: document.getElementById('render-culture')?.value || 'Auto-Detect from Prompt',
+                enhance_prompt: document.getElementById('render-enhance') ? document.getElementById('render-enhance').checked : true
             };
 
             try {
@@ -10587,13 +10637,21 @@
                 if (d.success && d.image_data) {
                     await AIProgressTracker.complete("Frame Rendered Successfully!");
                     lastRenderedImageData = d.image_data;
-                    lastRenderedPrompt = prompt;
+                    lastRenderedPrompt = d.refined_prompt || prompt;
 
                     const container = document.getElementById('render-result-container');
                     const img = document.getElementById('render-img-preview');
                     const dl = document.getElementById('btn-render-download');
+                    const refinedBox = document.getElementById('render-refined-box');
+                    const refinedText = document.getElementById('render-refined-text');
                     img.src = d.image_data;
                     dl.href = d.image_data;
+                    if (refinedBox && refinedText && d.refined_prompt) {
+                        refinedText.textContent = d.refined_prompt;
+                        refinedBox.style.display = 'block';
+                    } else if (refinedBox) {
+                        refinedBox.style.display = 'none';
+                    }
                     container.style.display = 'block';
                     showToast('Frame rendered successfully!');
                 } else if (d.cooldown) {

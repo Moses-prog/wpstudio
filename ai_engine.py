@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import base64
 import logging
 import asyncio
 import urllib.parse
@@ -1358,6 +1359,217 @@ class RenderCooldownError(Exception):
         self.remaining_seconds = remaining_seconds
         super().__init__(f"Visual engine cooldown: {remaining_seconds}s remaining.")
 
+def _snap_dim(value: int, min_val: int, max_val: int, step: int) -> int:
+    clamped = max(min_val, min(max_val, int(value)))
+    return int(round(clamped / step) * step)
+
+
+def _gemini_aspect_ratio(width: int, height: int) -> str:
+    if width == height:
+        return "1:1"
+    ratio = width / max(1, height)
+    if ratio >= 1.55:
+        return "16:9"
+    if ratio >= 1.2:
+        return "4:3"
+    if ratio <= 0.65:
+        return "9:16"
+    return "3:4"
+
+
+def _visual_is_configured(provider: str, creds: dict) -> bool:
+    if provider == "cloudflare":
+        return bool(creds.get("cloudflare_account_id") and creds.get("cloudflare_api_token"))
+    if provider == "gemini":
+        return bool(creds.get("gemini_image_api_key"))
+    if provider == "fal":
+        return bool(creds.get("fal_api_key"))
+    if provider == "openai":
+        return bool(creds.get("openai_image_api_key"))
+    if provider == "huggingface":
+        return bool(creds.get("hf_api_token"))
+    return False
+
+
+def _resolve_visual_chain(cfg: dict, creds: dict) -> list:
+    priority_order = ("cloudflare", "fal", "openai", "huggingface", "gemini")
+    chain = []
+    primary = cfg.get("primary", "cloudflare")
+    if _visual_is_configured(primary, creds):
+        chain.append(primary)
+
+    if cfg.get("auto_fallback", True) or not chain:
+        fb = cfg.get("fallback", "auto")
+        if fb not in ("auto", "none") and _visual_is_configured(fb, creds) and fb not in chain:
+            chain.append(fb)
+        if fb != "none":
+            for cand in priority_order:
+                if cand not in chain and _visual_is_configured(cand, creds):
+                    chain.append(cand)
+    return chain
+
+
+async def _call_cloudflare_visual(client: httpx.AsyncClient, prompt: str, width: int, height: int, seed: int, neg_prompt: str, model: str, creds: dict) -> bytes:
+    account_id = urllib.parse.quote(creds["cloudflare_account_id"], safe="")
+    api_token = creds["cloudflare_api_token"]
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    trimmed_prompt = prompt[:2000]
+
+    if "flux-2" in model:
+        form_data = {
+            "prompt": trimmed_prompt,
+            "width": str(_snap_dim(width, 256, 2048, 16)),
+            "height": str(_snap_dim(height, 256, 2048, 16)),
+            "steps": "20",
+        }
+        resp = await client.post(url, headers={"Authorization": f"Bearer {api_token}"}, data=form_data)
+    elif "flux-1" in model:
+        payload = {"prompt": trimmed_prompt, "steps": 6}
+        if seed and int(seed) > 0:
+            payload["seed"] = int(seed)
+        resp = await client.post(url, headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}, json=payload)
+    else:
+        payload = {
+            "prompt": trimmed_prompt,
+            "width": _snap_dim(width, 512, 1024, 64),
+            "height": _snap_dim(height, 512, 1024, 64),
+            "num_steps": 20,
+        }
+        if neg_prompt:
+            payload["negative_prompt"] = neg_prompt[:500]
+        resp = await client.post(url, headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}, json=payload)
+
+    if resp.status_code == 429:
+        raise RenderCooldownError(20)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Cloudflare Workers AI returned HTTP {resp.status_code}")
+
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if ctype.startswith("image/") and len(resp.content) > 512:
+        return resp.content
+
+    b64 = (resp.json().get("result") or {}).get("image") or ""
+    if not b64:
+        raise RuntimeError("Cloudflare Workers AI returned empty image output.")
+    img_bytes = base64.b64decode(b64)
+    if len(img_bytes) <= 512:
+        raise RuntimeError("Cloudflare Workers AI returned invalid image bytes.")
+    return img_bytes
+
+
+async def _call_gemini_visual(client: httpx.AsyncClient, prompt: str, width: int, height: int, model: str, creds: dict) -> bytes:
+    api_key = creds["gemini_image_api_key"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt[:4000]}]}],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {"aspectRatio": _gemini_aspect_ratio(width, height)},
+        },
+    }
+    resp = await client.post(url, headers={"x-goog-api-key": api_key, "Content-Type": "application/json"}, json=payload)
+    if resp.status_code == 429:
+        try:
+            msg = str((resp.json().get("error") or {}).get("message") or "")
+        except Exception:
+            msg = ""
+        if "free_tier" in msg.lower():
+            raise RuntimeError("Gemini Image models require Google Cloud billing enabled on your Gemini API key (free tier limit is 0).")
+        raise RenderCooldownError(20)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Gemini Image API returned HTTP {resp.status_code}")
+
+    data = resp.json()
+    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    for p in parts:
+        inline = p.get("inlineData") or p.get("inline_data") or {}
+        b64 = inline.get("data") or ""
+        if b64:
+            raw = base64.b64decode(b64)
+            if len(raw) > 512:
+                return raw
+    raise RuntimeError("Gemini Image returned no image bytes.")
+
+
+async def _call_fal_visual(client: httpx.AsyncClient, prompt: str, width: int, height: int, seed: int, model: str, creds: dict) -> bytes:
+    api_key = creds["fal_api_key"]
+    url = f"https://fal.run/{model.lstrip('/')}"
+    payload = {
+        "prompt": prompt[:3000],
+        "image_size": {"width": _snap_dim(width, 512, 1536, 32), "height": _snap_dim(height, 512, 1536, 32)},
+        "num_images": 1,
+        "enable_safety_checker": True,
+    }
+    if "schnell" in model:
+        payload["num_inference_steps"] = 4
+    if seed and int(seed) > 0:
+        payload["seed"] = int(seed)
+
+    resp = await client.post(url, headers={"Authorization": f"Key {api_key}", "Content-Type": "application/json"}, json=payload)
+    if resp.status_code == 429:
+        raise RenderCooldownError(15)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"fal.ai returned HTTP {resp.status_code}")
+
+    images = resp.json().get("images") or []
+    img_url = str((images[0] or {}).get("url") or "") if images else ""
+    if not img_url:
+        raise RuntimeError("fal.ai did not return an image URL.")
+    if img_url.startswith("data:image/") and ";base64," in img_url:
+        return base64.b64decode(img_url.split(";base64,", 1)[1])
+
+    parsed = urllib.parse.urlparse(img_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (host == "fal.media" or host.endswith(".fal.media") or host == "fal.ai" or host.endswith(".fal.ai")):
+        raise RuntimeError("fal.ai returned an untrusted image URL.")
+    dl = await client.get(img_url)
+    if dl.status_code >= 400 or len(dl.content) <= 512:
+        raise RuntimeError("Failed to fetch rendered image from fal.ai.")
+    return dl.content
+
+
+async def _call_openai_visual(client: httpx.AsyncClient, prompt: str, width: int, height: int, model: str, creds: dict) -> bytes:
+    api_key = creds["openai_image_api_key"]
+    is_dalle = model.lower().startswith("dall-e")
+    if is_dalle:
+        size = "1024x1024" if width == height else ("1792x1024" if width > height else "1024x1792")
+        payload = {"model": model, "prompt": prompt[:3800], "n": 1, "size": size, "response_format": "b64_json"}
+    else:
+        size = "1024x1024" if width == height else ("1536x1024" if width > height else "1024x1536")
+        payload = {"model": model, "prompt": prompt[:4000], "n": 1, "size": size, "quality": "medium", "output_format": "jpeg"}
+
+    resp = await client.post("https://api.openai.com/v1/images/generations", headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, json=payload)
+    if resp.status_code == 429:
+        raise RenderCooldownError(20)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"OpenAI Images returned HTTP {resp.status_code}")
+
+    items = resp.json().get("data") or []
+    b64 = (items[0] or {}).get("b64_json") if items else ""
+    if not b64:
+        raise RuntimeError("OpenAI Images returned empty output.")
+    return base64.b64decode(b64)
+
+
+async def _call_huggingface_visual(client: httpx.AsyncClient, prompt: str, width: int, height: int, neg_prompt: str, model: str, creds: dict) -> bytes:
+    token = creds["hf_api_token"]
+    url = f"https://router.huggingface.co/hf-inference/models/{model.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "image/*"}
+    params = {"width": _snap_dim(width, 512, 1280, 16), "height": _snap_dim(height, 512, 1280, 16)}
+    if neg_prompt:
+        params["negative_prompt"] = neg_prompt[:500]
+    resp = await client.post(url, headers=headers, json={"inputs": prompt[:2000], "parameters": params})
+    if resp.status_code == 400:
+        resp = await client.post(url, headers=headers, json={"inputs": prompt[:2000]})
+    if resp.status_code in (429, 503):
+        raise RenderCooldownError(20)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Hugging Face Inference returned HTTP {resp.status_code}")
+    if len(resp.content) <= 512:
+        raise RuntimeError("Hugging Face returned empty image output.")
+    return resp.content
+
+
 async def render_visual_frame(
     prompt: str,
     width: int = 1024,
@@ -1366,12 +1578,15 @@ async def render_visual_frame(
     user_api_key: str = None,
     style: str = "Human Realistic",
     culture: str = "Auto",
-    model: str = "flux",
+    model: str = None,
 ) -> bytes:
     """
-    Renders an in-chat visual preview frame using Flux cloud generation (not Turbo anime default).
-    Enforces location/demographic grounding and pure positive camera tokens before calling Pollinations.
+    Renders a visual frame using configured non-Pollinations AI providers
+    (Cloudflare Workers AI default, Gemini Native Image, fal.ai, OpenAI, Hugging Face)
+    with automatic fallback across configured credentials.
     """
+    import database
+
     clean_p = prompt or ""
     for neg_phrase in [
         "No captions, subtitles, slogans, watermarks, written dialogue, cropped legs, or floating text.",
@@ -1386,58 +1601,50 @@ async def render_visual_frame(
         brief=clean_p,
         culture=culture,
         max_length=765,
-    )
+    ) or "Candid real-life studio photograph, natural architectural light, 35mm photography"
 
-    model_name = (model or "flux").strip() or "flux"
-    encoded = urllib.parse.quote(_trim_word_boundary(clean_p, 780))
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&model={model_name}&nologo=true&enhance=false"
-    if seed:
-        url += f"&seed={seed}"
-
+    neg_prompt = ""
     if is_photographic_style(style, clean_p):
         neg_prompt = "anime, manga, cartoon, 2d illustration, cel shaded, comic, 3d cgi render, plastic skin, digital painting"
-        url += f"&negative_prompt={urllib.parse.quote(neg_prompt)}"
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    }
+    cfg = database.get_visual_ai_settings()
+    creds = dict(cfg.get("credentials") or {})
+    models = dict(cfg.get("models") or {})
+
     raw_token = (user_api_key or "").strip()
-    # Never forward Gemini API keys (AIza...) to Pollinations
-    if raw_token and not raw_token.startswith("AIza"):
-        pollen_key = raw_token
-    else:
-        pollen_key = os.getenv("POLLEN_API_KEY", "").strip()
-    if pollen_key:
-        headers["Authorization"] = f"Bearer {pollen_key}"
+    if raw_token and not creds.get("gemini_image_api_key"):
+        creds["gemini_image_api_key"] = raw_token
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.get(url, headers=headers)
-        if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
-            return resp.content
-        elif resp.status_code == 402:
+    chain = _resolve_visual_chain(cfg, creds)
+    if not chain:
+        raise RuntimeError(
+            "No Visual Image AI credentials configured yet. Add CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (free ~150+ images/day) or another provider."
+        )
+
+    last_err = None
+    timeout = float(os.getenv("VISUAL_HTTP_TIMEOUT", "45"))
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for provider in chain:
+            provider_model = models.get(provider) or ""
             try:
-                err_data = resp.json()
-                msg = err_data.get("error", {}).get("message", "")
-            except Exception:
-                msg = resp.text
+                if provider == "cloudflare":
+                    return await _call_cloudflare_visual(client, clean_p, width, height, seed, neg_prompt, provider_model, creds)
+                if provider == "gemini":
+                    return await _call_gemini_visual(client, clean_p, width, height, provider_model, creds)
+                if provider == "fal":
+                    return await _call_fal_visual(client, clean_p, width, height, seed, provider_model, creds)
+                if provider == "openai":
+                    return await _call_openai_visual(client, clean_p, width, height, provider_model, creds)
+                if provider == "huggingface":
+                    return await _call_huggingface_visual(client, clean_p, width, height, neg_prompt, provider_model, creds)
+            except Exception as exc:
+                last_err = exc
+                logger.warning(f"[VISUAL AI] Provider {provider} failed: {exc}")
+                continue
 
-            # Check for cooldown seconds in message, e.g. "Retry after 1s"
-            match = re.search(r'Retry after (\d+)s', msg)
-            if match:
-                secs = int(match.group(1))
-                # Auto-wait & retry if cooldown is 15s or less!
-                if secs <= 15:
-                    logger.info(f"Visual engine cooldown active ({secs}s). Auto-waiting {secs + 1.5}s before retry...")
-                    await asyncio.sleep(secs + 1.5)
-                    retry_resp = await client.get(url, headers=headers)
-                    if retry_resp.status_code == 200 and retry_resp.headers.get("content-type", "").startswith("image/"):
-                        return retry_resp.content
-
-                raise RenderCooldownError(secs)
-            else:
-                raise RenderCooldownError(20)
-        else:
-            raise RuntimeError(f"Visual rendering service returned HTTP {resp.status_code}")
+    if isinstance(last_err, RenderCooldownError):
+        raise last_err
+    raise RuntimeError(str(last_err or "Visual rendering failed across all configured providers."))
 
 async def adapt_story_to_scenes(
     story_text: str,

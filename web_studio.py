@@ -2807,6 +2807,11 @@ def api_admin_overview():
     transactions = database.get_credit_transactions(20)
     pricing = get_active_pricing_tiers()
     primary_k, fallback_k = ai_engine.get_master_keys()
+    visual_cfg = database.get_visual_ai_settings()
+    visual_creds = visual_cfg.get("credentials") or {}
+    visual_configured = [
+        p for p in database.VISUAL_PROVIDERS if ai_engine._visual_is_configured(p, visual_creds)
+    ]
 
     return jsonify({
         "success": True,
@@ -2818,6 +2823,10 @@ def api_admin_overview():
             "fallback_key_preview": f"{fallback_k[:6]}...{fallback_k[-4:]}" if fallback_k else "Not Set",
             "has_openai_key": bool(settings.get("openai_api_key")),
             "openai_key_preview": f"{settings.get('openai_api_key')[:6]}...{settings.get('openai_api_key')[-4:]}" if settings.get("openai_api_key") else "Not Set",
+            "visual_ai_primary": visual_cfg.get("primary", "cloudflare"),
+            "visual_ai_fallback": visual_cfg.get("fallback", "auto"),
+            "visual_ai_auto_fallback": bool(visual_cfg.get("auto_fallback", True)),
+            "visual_configured_providers": visual_configured,
             "model_gemini_enabled": settings.get("model_gemini_enabled", "1") != "0",
             "model_gpt_enabled": settings.get("model_gpt_enabled", "1") != "0",
             "model_claude_enabled": settings.get("model_claude_enabled", "1") != "0",
@@ -3054,6 +3063,25 @@ def api_admin_update_settings():
         act = "1" if raw_act in [True, 1, "1"] else "0"
         updates["announcement_banner_active"] = act
         updates["announcement_active"] = act
+
+    # Multi-Provider Visual AI settings (non-secret routing synced via Supabase; local keys stored cleanly)
+    if "visual_ai_primary" in data:
+        vp = str(data["visual_ai_primary"]).strip().lower()
+        if vp in database.VISUAL_PROVIDERS:
+            updates["visual_ai_primary"] = vp
+    if "visual_ai_fallback" in data:
+        vf = str(data["visual_ai_fallback"]).strip().lower()
+        if vf in ("auto", "none") or vf in database.VISUAL_PROVIDERS:
+            updates["visual_ai_fallback"] = vf
+    if "visual_ai_auto_fallback" in data:
+        updates["visual_ai_auto_fallback"] = "1" if data["visual_ai_auto_fallback"] in [True, 1, "1"] else "0"
+    for vp in database.VISUAL_PROVIDERS:
+        mk = f"visual_model_{vp}"
+        if mk in data and str(data[mk]).strip():
+            updates[mk] = str(data[mk]).strip()
+    for sk in ("cloudflare_account_id", "cloudflare_api_token", "gemini_image_api_key", "fal_api_key", "openai_image_api_key", "hf_api_token"):
+        if sk in data and str(data[sk]).strip():
+            updates[sk] = str(data[sk]).strip()
 
     saved = database.update_system_settings(updates)
     return jsonify({"success": True, "settings": saved})
@@ -3664,3 +3692,237 @@ def api_ugc_send_history_to_telegram():
         return jsonify({"success": True, "message": "PDF sent to Telegram!"})
     except Exception as e:
         return jsonify({"success": False, "error": sanitize_user_error(e)}), 500
+
+
+# ============================================================================
+# WP STUDIO WEBSITE HMAC BRIDGE (ISOLATED FROM TELEGRAM BOT POLLING)
+# ============================================================================
+
+def _bridge_secret() -> str:
+    return os.getenv("RENDER_BRIDGE_SECRET", "").strip()
+
+
+def _sign_bridge_payload(raw_body: str, timestamp: int, secret: str) -> str:
+    msg = f"{timestamp}.{raw_body}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _verify_bridge_signature(raw_body: str, sig_header: str, ts_header: str) -> bool:
+    secret = _bridge_secret()
+    if not secret or not sig_header or not ts_header or not ts_header.isdigit():
+        return False
+    ts = int(ts_header)
+    if abs(int(time.time()) - ts) > 120:
+        return False
+    expected = _sign_bridge_payload(raw_body, ts, secret)
+    return hmac.compare_digest(expected, sig_header.strip())
+
+
+def _post_bridge_callback(callback_url: str, payload: dict) -> None:
+    secret = _bridge_secret()
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    ts = int(time.time())
+    sig = _sign_bridge_payload(raw, ts, secret)
+    headers = {
+        "Content-Type": "application/json",
+        "X-WP-Timestamp": str(ts),
+        "X-WP-Signature": sig,
+    }
+    for attempt in range(2):
+        try:
+            r = requests.post(callback_url, data=raw.encode("utf-8"), headers=headers, timeout=25)
+            if r.status_code < 300:
+                return
+            logger.warning(f"[BRIDGE CALLBACK] HTTP {r.status_code}: {r.text[:200]}")
+        except Exception as cb_err:
+            logger.warning(f"[BRIDGE CALLBACK ERROR attempt {attempt+1}]: {cb_err}")
+        if attempt == 0:
+            time.sleep(2)
+
+
+def _execute_bridge_engine(engine: str, inp: dict) -> dict:
+    brief = str(inp.get("brief") or inp.get("topic") or "").strip()
+    genre = str(inp.get("genre") or "Drama").strip()
+    visual_style = str(inp.get("visual_style") or inp.get("style") or "Human Realistic").strip()
+    culture = str(inp.get("culture") or "Universal").strip()
+    length_tier = str(inp.get("length_tier") or "Short").strip()
+    delivery_fmt = str(inp.get("delivery_format") or "Dialogue / Narrative").strip()
+    title_hint = str(inp.get("character_name") or inp.get("brand_name") or inp.get("channel_name") or "").strip()
+
+    if engine == "storycraft":
+        concept = {
+            "title": title_hint or brief[:72] or "StoryCraft Production",
+            "hook": brief[:240],
+            "logline": brief[:500],
+        }
+        story = run_async(ai_engine.generate_full_story_package(
+            concept=concept,
+            culture=culture,
+            visual_style=visual_style,
+            genre=genre,
+            delivery_format=delivery_fmt,
+            length_tier=length_tier,
+            channel_name=str(inp.get("channel_name") or ""),
+        ))
+        return {
+            "status": "completed",
+            "title": story.get("title") or concept["title"],
+            "summary": story.get("hook") or story.get("logline") or brief[:220],
+            "payload": story,
+            "create_project": True,
+        }
+
+    if engine == "tooncraft":
+        story = run_async(ai_engine.generate_tooncraft_story_package(
+            length_tier=length_tier or "5 min",
+            topic_mode="I Provide Topic",
+            custom_topic=brief,
+            character_type=str(inp.get("character_type") or "Kids"),
+            age_band=str(inp.get("age_band") or "4-7 Years"),
+            genre=genre or "Adventure & Quest",
+            tone=str(inp.get("tone") or "Playful & Cheerful"),
+            has_songs=bool(inp.get("include_songs", True)),
+            has_dance=bool(inp.get("include_dance", True)),
+            has_interactive=True,
+        ))
+        return {
+            "status": "completed",
+            "title": story.get("title") or brief[:72] or "ToonCraft Episode",
+            "summary": story.get("logline") or story.get("hook") or brief[:220],
+            "payload": story,
+            "create_project": True,
+        }
+
+    if engine == "podcast":
+        ep = run_async(ai_engine.generate_podcast_package(
+            category=genre or "Business",
+            topic_mode="Custom Topic",
+            custom_topic=brief,
+            user_perspective="",
+            host_format=str(inp.get("host_format") or "Two Hosts"),
+            visual_style=visual_style or "Human Realistic",
+            discussion_dynamic=str(inp.get("discussion_dynamic") or "Unfiltered Banter"),
+            studio_archetype=str(inp.get("studio_archetype") or "Dark Moody Acoustic"),
+            aspect_ratio=str(inp.get("aspect") or "16:9 Widescreen"),
+            channel_name=str(inp.get("channel_name") or ""),
+        ))
+        return {
+            "status": "completed",
+            "title": ep.get("title") or brief[:72] or "Podcast Production",
+            "summary": ep.get("hook") or ep.get("logline") or brief[:220],
+            "payload": ep,
+            "create_project": True,
+        }
+
+    if engine == "story_adapter":
+        adapted = run_async(ai_engine.adapt_story_to_scenes(
+            story_text=brief,
+            genre=genre or "Drama",
+            cinematic_filter=visual_style or "Human Realistic",
+            art_style=visual_style or "Cinematic",
+            target_duration=length_tier or "Short",
+            delivery_format=delivery_fmt,
+            remodel_names=bool(inp.get("remodel_names", False)),
+        ))
+        return {
+            "status": "completed",
+            "title": adapted.get("title") or "Adapted Production",
+            "summary": adapted.get("logline") or brief[:220],
+            "payload": adapted,
+            "create_project": True,
+        }
+
+    if engine == "remixcraft":
+        remixed = run_async(ai_engine.generate_remodeled_production_package(
+            selected_concept={"title": brief[:72] or "Remixed Production", "logline": brief},
+            source_summary=brief,
+            culture=culture,
+            target_duration=length_tier or "Short",
+            art_style=visual_style or "Human Realistic",
+            visual_filter=visual_style or "Human Realistic",
+        ))
+        return {
+            "status": "completed",
+            "title": remixed.get("title") or "RemixCraft Production",
+            "summary": remixed.get("logline") or brief[:220],
+            "payload": remixed,
+            "create_project": True,
+        }
+
+    if engine == "adcraft":
+        ugc = run_async(ai_engine.generate_ugc_ad(
+            mode="standard",
+            business_name=str(inp.get("brand_name") or "Brand Studio"),
+            business_niche=genre or "Consumer Brand",
+            product_description=brief,
+            additional_notes=str(inp.get("target_audience") or ""),
+            call_to_action=str(inp.get("cta") or "link_in_bio"),
+        ))
+        return {
+            "status": "completed",
+            "title": ugc.get("campaign_title") or str(inp.get("brand_name") or "AdCraft Campaign"),
+            "summary": ugc.get("hook") or brief[:220],
+            "payload": ugc,
+            "create_project": True,
+        }
+
+    raise ValueError(f"Unsupported Render Bridge engine: {engine}")
+
+
+@app.route('/api/bridge/health', methods=['GET'])
+def api_bridge_health():
+    secret_ready = bool(_bridge_secret())
+    keys_ready = bool(os.getenv("DEFAULT_GEMINI_API_KEY", "").strip() or os.getenv("GEMINI_API_KEY", "").strip())
+    return jsonify({
+        "ok": True,
+        "service": "wpstudio-render-bridge",
+        "configured": secret_ready,
+        "ai_ready": keys_ready,
+    }), 200
+
+
+@app.route('/api/bridge/generate', methods=['POST'])
+def api_bridge_generate():
+    if not _bridge_secret():
+        return jsonify({"ok": False, "error": "Bridge secret is not configured on Render."}), 503
+
+    raw_body = request.get_data(as_text=True) or ""
+    sig = request.headers.get("X-WP-Signature", "")
+    ts = request.headers.get("X-WP-Timestamp", "")
+    if not _verify_bridge_signature(raw_body, sig, ts):
+        return jsonify({"ok": False, "error": "Invalid or expired bridge signature."}), 401
+
+    try:
+        data = json.loads(raw_body) if raw_body else {}
+    except Exception:
+        return jsonify({"ok": False, "error": "Invalid JSON body."}), 400
+
+    job_uuid = str(data.get("job_uuid") or "").strip()
+    engine = str(data.get("engine") or "").strip()
+    callback_url = str(data.get("callback_url") or "").strip()
+    inp = data.get("input") if isinstance(data.get("input"), dict) else {}
+
+    if not job_uuid or not engine or not callback_url:
+        return jsonify({"ok": False, "error": "job_uuid, engine, and callback_url are required."}), 422
+
+    supported = {"storycraft", "tooncraft", "podcast", "story_adapter", "remixcraft", "adcraft"}
+    if engine not in supported:
+        return jsonify({"ok": False, "error": f"Engine {engine} executes locally on WP Studio web."}), 422
+
+    def _worker():
+        try:
+            res = _execute_bridge_engine(engine, inp)
+            res["job_uuid"] = job_uuid
+            res["engine"] = engine
+            _post_bridge_callback(callback_url, res)
+        except Exception as err:
+            logger.warning(f"[BRIDGE WORKER FAILED {job_uuid}]: {err}")
+            _post_bridge_callback(callback_url, {
+                "job_uuid": job_uuid,
+                "engine": engine,
+                "status": "failed",
+                "error_message": str(err)[:400],
+            })
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return jsonify({"ok": True, "accepted": True, "job_uuid": job_uuid}), 202

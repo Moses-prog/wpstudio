@@ -157,3 +157,105 @@ BEGIN
     RETURN QUERY SELECT TRUE, v_updated_credits, v_updated_tier, FALSE;
 END;
 $$;
+
+-- 8. Ephemeral Render SQLite persistence tables (settings, CastLock, AdCraft history)
+CREATE TABLE IF NOT EXISTS public.wp_studio_system_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.wp_studio_system_settings ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'wp_studio_system_settings'
+          AND policyname = 'Allow service read/write to wp_studio_system_settings'
+    ) THEN
+        CREATE POLICY "Allow service read/write to wp_studio_system_settings"
+            ON public.wp_studio_system_settings
+            FOR ALL USING (true) WITH CHECK (true);
+    END IF;
+END
+$$;
+
+CREATE TABLE IF NOT EXISTS public.wp_studio_cast_characters (
+    id BIGINT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    name TEXT,
+    age TEXT,
+    gender TEXT,
+    complexion TEXT,
+    nose_type TEXT,
+    hairstyle TEXT,
+    custom_hairstyle TEXT,
+    hair_color TEXT,
+    body_size TEXT,
+    height TEXT,
+    expression TEXT,
+    outfit_style TEXT,
+    custom_outfit TEXT,
+    background TEXT,
+    lighting TEXT,
+    art_style TEXT,
+    purpose TEXT,
+    reference_image_path TEXT,
+    reference_instruction TEXT,
+    vision_biometrics TEXT,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wp_studio_cast_characters_user
+    ON public.wp_studio_cast_characters (user_id, id DESC);
+
+ALTER TABLE public.wp_studio_cast_characters ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'wp_studio_cast_characters'
+          AND policyname = 'Allow service read/write to wp_studio_cast_characters'
+    ) THEN
+        CREATE POLICY "Allow service read/write to wp_studio_cast_characters"
+            ON public.wp_studio_cast_characters
+            FOR ALL USING (true) WITH CHECK (true);
+    END IF;
+END
+$$;
+
+CREATE TABLE IF NOT EXISTS public.wp_studio_ugc_history (
+    id BIGINT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    campaign_title TEXT,
+    mode TEXT,
+    brand_or_product TEXT,
+    script_pdf_filename TEXT,
+    prompts_pdf_filename TEXT,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_wp_studio_ugc_history_user
+    ON public.wp_studio_ugc_history (user_id, id DESC);
+
+ALTER TABLE public.wp_studio_ugc_history ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename = 'wp_studio_ugc_history'
+          AND policyname = 'Allow service read/write to wp_studio_ugc_history'
+    ) THEN
+        CREATE POLICY "Allow service read/write to wp_studio_ugc_history"
+            ON public.wp_studio_ugc_history
+            FOR ALL USING (true) WITH CHECK (true);
+    END IF;
+END
+$$;

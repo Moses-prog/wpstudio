@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 logger = logging.getLogger("WPStudio")
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "wp_studio.db")
@@ -209,8 +209,125 @@ def init_db():
         pass
     conn.commit()
     conn.close()
-    # Always sync all creators from Supabase into local SQLite so admin is never wiped on restart
+    # Always sync creators & runtime settings from Supabase into local SQLite so Render restarts never wipe data
     sync_users_from_supabase()
+    sync_settings_from_supabase()
+    sync_cast_characters_from_supabase()
+    sync_ugc_history_from_supabase()
+
+
+def sync_settings_from_supabase():
+    """Restores admin system_settings from Supabase after Render container restarts."""
+    if not supabase_client:
+        return
+    try:
+        res = supabase_client.table("wp_studio_system_settings").select("*").execute()
+        if res.data:
+            conn = get_connection()
+            cursor = conn.cursor()
+            for row in res.data:
+                k = row.get("setting_key")
+                if not k:
+                    continue
+                v = row.get("setting_value")
+                ts = row.get("updated_at") or datetime.utcnow().isoformat()
+                cursor.execute("""
+                    INSERT INTO system_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """, (str(k), "" if v is None else str(v), str(ts)))
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[DB SYNC] Notice during Supabase settings sync: {e}")
+
+
+def sync_cast_characters_from_supabase(user_id: int = None):
+    """Restores CastLock character sheets & biometrics from Supabase."""
+    if not supabase_client:
+        return
+    try:
+        q = supabase_client.table("wp_studio_cast_characters").select("*")
+        if user_id is not None:
+            q = q.eq("user_id", int(user_id))
+        res = q.execute()
+        if res.data:
+            conn = get_connection()
+            cursor = conn.cursor()
+            for c in res.data:
+                cid = c.get("id")
+                if not cid:
+                    continue
+                cursor.execute("""
+                    INSERT INTO cast_characters (
+                        id, user_id, name, age, gender, complexion, nose_type,
+                        hairstyle, custom_hairstyle, hair_color, body_size,
+                        height, expression, outfit_style, custom_outfit,
+                        background, lighting, art_style, purpose,
+                        reference_image_path, reference_instruction, vision_biometrics, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name, age=excluded.age, gender=excluded.gender,
+                        complexion=excluded.complexion, nose_type=excluded.nose_type,
+                        hairstyle=excluded.hairstyle, custom_hairstyle=excluded.custom_hairstyle,
+                        hair_color=excluded.hair_color, body_size=excluded.body_size,
+                        height=excluded.height, expression=excluded.expression,
+                        outfit_style=excluded.outfit_style, custom_outfit=excluded.custom_outfit,
+                        background=excluded.background, lighting=excluded.lighting,
+                        art_style=excluded.art_style, purpose=excluded.purpose,
+                        reference_image_path=excluded.reference_image_path,
+                        reference_instruction=excluded.reference_instruction,
+                        vision_biometrics=excluded.vision_biometrics,
+                        updated_at=excluded.updated_at
+                """, (
+                    cid, c.get("user_id"), c.get("name"), c.get("age"), c.get("gender"),
+                    c.get("complexion"), c.get("nose_type"), c.get("hairstyle"), c.get("custom_hairstyle"),
+                    c.get("hair_color"), c.get("body_size"), c.get("height"), c.get("expression"),
+                    c.get("outfit_style"), c.get("custom_outfit"), c.get("background"), c.get("lighting"),
+                    c.get("art_style"), c.get("purpose"), c.get("reference_image_path"),
+                    c.get("reference_instruction"), c.get("vision_biometrics"),
+                    c.get("created_at"), c.get("updated_at"),
+                ))
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[DB SYNC] Notice during Supabase cast sync: {e}")
+
+
+def sync_ugc_history_from_supabase(user_id: int = None):
+    """Restores AdCraft / UGC history records from Supabase."""
+    if not supabase_client:
+        return
+    try:
+        q = supabase_client.table("wp_studio_ugc_history").select("*")
+        if user_id is not None:
+            q = q.eq("user_id", int(user_id))
+        res = q.order("id", desc=True).limit(100).execute()
+        if res.data:
+            conn = get_connection()
+            cursor = conn.cursor()
+            for r in res.data:
+                rid = r.get("id")
+                if not rid:
+                    continue
+                cursor.execute("""
+                    INSERT INTO ugc_history (id, user_id, campaign_title, mode, brand_or_product, script_pdf_filename, prompts_pdf_filename, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        campaign_title=excluded.campaign_title,
+                        mode=excluded.mode,
+                        brand_or_product=excluded.brand_or_product,
+                        script_pdf_filename=excluded.script_pdf_filename,
+                        prompts_pdf_filename=excluded.prompts_pdf_filename
+                """, (
+                    rid, r.get("user_id"), r.get("campaign_title"), r.get("mode"),
+                    r.get("brand_or_product"), r.get("script_pdf_filename"),
+                    r.get("prompts_pdf_filename"), r.get("created_at"),
+                ))
+            conn.commit()
+            conn.close()
+    except Exception as e:
+        logger.warning(f"[DB SYNC] Notice during Supabase ugc sync: {e}")
 
 def sync_users_from_supabase():
     """
@@ -772,60 +889,96 @@ def get_user_story_history(user_id: int) -> list:
 # WP CASTLOCK — CHARACTER PERSISTENCE & ROSTER ENGINE
 # ============================================================================
 def save_character(user_id: int, char_data: dict) -> int:
-    conn = get_connection()
-    cursor = conn.cursor()
     now = datetime.utcnow().isoformat()
     char_id = char_data.get("id")
 
-    if char_id:
-        cursor.execute("""
-        UPDATE cast_characters SET
-            name = ?, age = ?, gender = ?, complexion = ?, nose_type = ?,
-            hairstyle = ?, custom_hairstyle = ?, hair_color = ?, body_size = ?,
-            height = ?, expression = ?, outfit_style = ?, custom_outfit = ?,
-            background = ?, lighting = ?, art_style = ?, purpose = ?,
-            reference_image_path = ?, reference_instruction = ?, vision_biometrics = ?, updated_at = ?
-        WHERE id = ? AND user_id = ?
-        """, (
-            char_data.get("name", "Kemi"), str(char_data.get("age", "28")), char_data.get("gender", "Female"),
-            char_data.get("complexion", "Medium brown"), char_data.get("nose_type", "Broad / Wide"),
-            char_data.get("hairstyle", "Braids"), char_data.get("custom_hairstyle", ""),
-            char_data.get("hair_color", "Black (#000000)"), char_data.get("body_size", "Average"),
-            char_data.get("height", "Tall"), char_data.get("expression", "Happy"),
-            char_data.get("outfit_style", "Ankara"), char_data.get("custom_outfit", ""),
-            char_data.get("background", "Neutral studio"), char_data.get("lighting", "Studio"),
-            char_data.get("art_style", "Realistic"), char_data.get("purpose", "Film"),
-            char_data.get("reference_image_path"), char_data.get("reference_instruction"), char_data.get("vision_biometrics"),
-            now, char_id, user_id
-        ))
-    else:
-        cursor.execute("""
+    if not char_id:
+        highest_id = 0
+        if supabase_client:
+            try:
+                res = supabase_client.table("wp_studio_cast_characters").select("id").order("id", desc=True).limit(1).execute()
+                if res.data and res.data[0].get("id"):
+                    highest_id = max(highest_id, int(res.data[0]["id"]))
+            except Exception:
+                pass
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT MAX(id) FROM cast_characters")
+        row = cursor.fetchone()
+        conn.close()
+        if row and row[0]:
+            highest_id = max(highest_id, int(row[0]))
+        char_id = highest_id + 1
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
         INSERT INTO cast_characters (
-            user_id, name, age, gender, complexion, nose_type,
+            id, user_id, name, age, gender, complexion, nose_type,
             hairstyle, custom_hairstyle, hair_color, body_size,
             height, expression, outfit_style, custom_outfit,
             background, lighting, art_style, purpose,
             reference_image_path, reference_instruction, vision_biometrics, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, char_data.get("name", "Kemi"), str(char_data.get("age", "28")), char_data.get("gender", "Female"),
-            char_data.get("complexion", "Medium brown"), char_data.get("nose_type", "Broad / Wide"),
-            char_data.get("hairstyle", "Braids"), char_data.get("custom_hairstyle", ""),
-            char_data.get("hair_color", "Black (#000000)"), char_data.get("body_size", "Average"),
-            char_data.get("height", "Tall"), char_data.get("expression", "Happy"),
-            char_data.get("outfit_style", "Ankara"), char_data.get("custom_outfit", ""),
-            char_data.get("background", "Neutral studio"), char_data.get("lighting", "Studio"),
-            char_data.get("art_style", "Realistic"), char_data.get("purpose", "Film"),
-            char_data.get("reference_image_path"), char_data.get("reference_instruction"), char_data.get("vision_biometrics"),
-            now, now
-        ))
-        char_id = cursor.lastrowid
-
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name, age = excluded.age, gender = excluded.gender, complexion = excluded.complexion,
+            nose_type = excluded.nose_type, hairstyle = excluded.hairstyle, custom_hairstyle = excluded.custom_hairstyle,
+            hair_color = excluded.hair_color, body_size = excluded.body_size, height = excluded.height,
+            expression = excluded.expression, outfit_style = excluded.outfit_style, custom_outfit = excluded.custom_outfit,
+            background = excluded.background, lighting = excluded.lighting, art_style = excluded.art_style,
+            purpose = excluded.purpose, reference_image_path = excluded.reference_image_path,
+            reference_instruction = excluded.reference_instruction, vision_biometrics = excluded.vision_biometrics,
+            updated_at = excluded.updated_at
+    """, (
+        int(char_id), user_id, char_data.get("name", "Kemi"), str(char_data.get("age", "28")), char_data.get("gender", "Female"),
+        char_data.get("complexion", "Medium brown"), char_data.get("nose_type", "Broad / Wide"),
+        char_data.get("hairstyle", "Braids"), char_data.get("custom_hairstyle", ""),
+        char_data.get("hair_color", "Black (#000000)"), char_data.get("body_size", "Average"),
+        char_data.get("height", "Tall"), char_data.get("expression", "Happy"),
+        char_data.get("outfit_style", "Ankara"), char_data.get("custom_outfit", ""),
+        char_data.get("background", "Neutral studio"), char_data.get("lighting", "Studio"),
+        char_data.get("art_style", "Realistic"), char_data.get("purpose", "Film"),
+        char_data.get("reference_image_path"), char_data.get("reference_instruction"), char_data.get("vision_biometrics"),
+        now, now
+    ))
     conn.commit()
     conn.close()
-    return char_id
+
+    if supabase_client:
+        try:
+            supabase_client.table("wp_studio_cast_characters").upsert({
+                "id": int(char_id),
+                "user_id": int(user_id),
+                "name": char_data.get("name", "Kemi"),
+                "age": str(char_data.get("age", "28")),
+                "gender": char_data.get("gender", "Female"),
+                "complexion": char_data.get("complexion", "Medium brown"),
+                "nose_type": char_data.get("nose_type", "Broad / Wide"),
+                "hairstyle": char_data.get("hairstyle", "Braids"),
+                "custom_hairstyle": char_data.get("custom_hairstyle", ""),
+                "hair_color": char_data.get("hair_color", "Black (#000000)"),
+                "body_size": char_data.get("body_size", "Average"),
+                "height": char_data.get("height", "Tall"),
+                "expression": char_data.get("expression", "Happy"),
+                "outfit_style": char_data.get("outfit_style", "Ankara"),
+                "custom_outfit": char_data.get("custom_outfit", ""),
+                "background": char_data.get("background", "Neutral studio"),
+                "lighting": char_data.get("lighting", "Studio"),
+                "art_style": char_data.get("art_style", "Realistic"),
+                "purpose": char_data.get("purpose", "Film"),
+                "reference_image_path": char_data.get("reference_image_path"),
+                "reference_instruction": char_data.get("reference_instruction"),
+                "vision_biometrics": char_data.get("vision_biometrics"),
+                "created_at": now,
+                "updated_at": now,
+            }).execute()
+        except Exception as e:
+            logger.warning(f"Supabase save character notice: {e}")
+
+    return int(char_id)
 
 def get_user_characters(user_id: int) -> list:
+    sync_cast_characters_from_supabase(user_id)
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM cast_characters WHERE user_id = ? ORDER BY id DESC", (user_id,))
@@ -847,6 +1000,11 @@ def delete_character(char_id: int, user_id: int):
     cursor.execute("DELETE FROM cast_characters WHERE id = ? AND user_id = ?", (char_id, user_id))
     conn.commit()
     conn.close()
+    if supabase_client:
+        try:
+            supabase_client.table("wp_studio_cast_characters").delete().eq("id", int(char_id)).eq("user_id", int(user_id)).execute()
+        except Exception as e:
+            logger.warning(f"Supabase delete character notice: {e}")
 
 # ============================================================================
 # MASTER ADMIN GOVERNANCE & AUDIT ENGINE
@@ -901,18 +1059,111 @@ def get_master_gemini_keys() -> tuple:
         primary_key = os.getenv("DEFAULT_GEMINI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")
     return primary_key, fallback_key
 
+
+_VISUAL_SECRET_KEYS = {
+    "cloudflare_account_id",
+    "cloudflare_api_token",
+    "gemini_image_api_key",
+    "fal_api_key",
+    "openai_image_api_key",
+    "hf_api_token",
+}
+
+VISUAL_PROVIDERS = ("cloudflare", "gemini", "fal", "openai", "huggingface")
+
+_VISUAL_DEFAULT_MODELS = {
+    "cloudflare": "@cf/black-forest-labs/flux-1-schnell",
+    "gemini": "gemini-2.5-flash-image",
+    "fal": "fal-ai/flux/schnell",
+    "openai": "gpt-image-1",
+    "huggingface": "black-forest-labs/FLUX.1-schnell",
+}
+
+
+def get_visual_ai_settings() -> dict:
+    """
+    Resolves Visual AI provider routing (non-secret via system_settings + Supabase)
+    and provider credentials (.env first, then local system_settings fallback).
+    """
+    try:
+        settings = get_system_settings()
+    except Exception:
+        settings = {}
+
+    primary = (settings.get("visual_ai_primary") or os.getenv("VISUAL_AI_PROVIDER", "cloudflare")).strip().lower()
+    if primary not in VISUAL_PROVIDERS:
+        primary = "cloudflare"
+
+    fallback = (settings.get("visual_ai_fallback") or os.getenv("VISUAL_AI_FALLBACK", "auto")).strip().lower()
+    if fallback not in ("auto", "none") and fallback not in VISUAL_PROVIDERS:
+        fallback = "auto"
+
+    raw_auto = (settings.get("visual_ai_auto_fallback") or os.getenv("VISUAL_AI_AUTO_FALLBACK", "1")).strip().lower()
+    auto_fallback = raw_auto not in ("0", "false", "no", "off")
+
+    models = {}
+    for p, default_m in _VISUAL_DEFAULT_MODELS.items():
+        env_var = {
+            "cloudflare": "CLOUDFLARE_IMAGE_MODEL",
+            "gemini": "GEMINI_IMAGE_MODEL",
+            "fal": "FAL_IMAGE_MODEL",
+            "openai": "OPENAI_IMAGE_MODEL",
+            "huggingface": "HF_IMAGE_MODEL",
+        }[p]
+        models[p] = (settings.get(f"visual_model_{p}") or os.getenv(env_var, default_m)).strip() or default_m
+
+    gem_primary, _ = get_master_gemini_keys()
+    creds = {
+        "cloudflare_account_id": (os.getenv("CLOUDFLARE_ACCOUNT_ID", "") or settings.get("cloudflare_account_id", "")).strip(),
+        "cloudflare_api_token": (os.getenv("CLOUDFLARE_API_TOKEN", "") or settings.get("cloudflare_api_token", "")).strip(),
+        "gemini_image_api_key": (
+            os.getenv("GEMINI_IMAGE_API_KEY", "")
+            or settings.get("gemini_image_api_key", "")
+            or gem_primary
+        ).strip(),
+        "fal_api_key": (os.getenv("FAL_API_KEY", "") or os.getenv("FAL_KEY", "") or settings.get("fal_api_key", "")).strip(),
+        "openai_image_api_key": (
+            os.getenv("OPENAI_API_KEY", "")
+            or settings.get("openai_image_api_key", "")
+            or settings.get("openai_api_key", "")
+        ).strip(),
+        "hf_api_token": (
+            os.getenv("HF_TOKEN", "")
+            or os.getenv("HUGGINGFACE_TOKEN", "")
+            or settings.get("hf_api_token", "")
+        ).strip(),
+    }
+
+    return {
+        "primary": primary,
+        "fallback": fallback,
+        "auto_fallback": auto_fallback,
+        "models": models,
+        "credentials": creds,
+    }
+
+
 def update_system_settings(new_settings: dict) -> dict:
     conn = get_connection()
     cursor = conn.cursor()
     now_ts = datetime.utcnow().isoformat()
+    cloud_rows = []
     for k, v in new_settings.items():
+        key_str = str(k)
         cursor.execute("""
         INSERT INTO system_settings (key, value, updated_at)
         VALUES (?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-        """, (str(k), str(v), now_ts))
+        """, (key_str, str(v), now_ts))
+        if key_str not in _VISUAL_SECRET_KEYS:
+            cloud_rows.append({"setting_key": key_str, "setting_value": str(v), "updated_at": now_ts})
     conn.commit()
     conn.close()
+    if supabase_client and cloud_rows:
+        try:
+            supabase_client.table("wp_studio_system_settings").upsert(cloud_rows).execute()
+        except Exception as e:
+            logger.warning(f"Supabase update settings notice: {e}")
     return get_system_settings()
 
 def get_all_users(search: str = None, limit: int = 50) -> list:
@@ -1118,16 +1369,46 @@ init_db()
 def save_ugc_history(user_id: int, campaign_title: str, mode: str, brand: str, script_pdf: str, prompts_pdf: str):
     from datetime import datetime
     now = datetime.utcnow().isoformat()
+    s_pdf = os.path.basename(script_pdf) if script_pdf else ""
+    p_pdf = os.path.basename(prompts_pdf) if prompts_pdf else ""
+    highest_id = 0
+    if supabase_client:
+        try:
+            res = supabase_client.table("wp_studio_ugc_history").select("id").order("id", desc=True).limit(1).execute()
+            if res.data and res.data[0].get("id"):
+                highest_id = max(highest_id, int(res.data[0]["id"]))
+        except Exception:
+            pass
     conn = get_connection()
     cursor = conn.cursor()
+    cursor.execute("SELECT MAX(id) FROM ugc_history")
+    row = cursor.fetchone()
+    if row and row[0]:
+        highest_id = max(highest_id, int(row[0]))
+    next_id = highest_id + 1
     cursor.execute("""
-        INSERT INTO ugc_history (user_id, campaign_title, mode, brand_or_product, script_pdf_filename, prompts_pdf_filename, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (user_id, campaign_title, mode, brand, os.path.basename(script_pdf) if script_pdf else "", os.path.basename(prompts_pdf) if prompts_pdf else "", now))
+        INSERT INTO ugc_history (id, user_id, campaign_title, mode, brand_or_product, script_pdf_filename, prompts_pdf_filename, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (next_id, user_id, campaign_title, mode, brand, s_pdf, p_pdf, now))
     conn.commit()
     conn.close()
+    if supabase_client:
+        try:
+            supabase_client.table("wp_studio_ugc_history").upsert({
+                "id": next_id,
+                "user_id": int(user_id),
+                "campaign_title": campaign_title,
+                "mode": mode,
+                "brand_or_product": brand,
+                "script_pdf_filename": s_pdf,
+                "prompts_pdf_filename": p_pdf,
+                "created_at": now,
+            }).execute()
+        except Exception as e:
+            logger.warning(f"Supabase save ugc notice: {e}")
 
 def get_user_ugc_history(user_id: int) -> list:
+    sync_ugc_history_from_supabase(user_id)
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("""

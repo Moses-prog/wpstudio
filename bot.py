@@ -130,8 +130,29 @@ TIMEZONES = [
 ]
 DELIVERY_FORMATS = ["Dialogue / Narrative", "Dialogue", "Narrative"]
 
+def _build_bot_user_keys(user: dict) -> dict:
+    uid = user.get("user_id") or user.get("id")
+    return {
+        "custom_gemini_key": user.get("custom_gemini_key"),
+        "custom_openai_key": user.get("custom_openai_key"),
+        "custom_claude_key": user.get("custom_claude_key"),
+        "is_admin": database.is_admin(uid) if uid else False,
+    }
+
+
+def _describe_byok_status(user: dict) -> str:
+    parts = []
+    if user.get("custom_gemini_key"):
+        parts.append("Gemini")
+    if user.get("custom_claude_key"):
+        parts.append("Claude")
+    if user.get("custom_openai_key"):
+        parts.append("OpenAI")
+    return f"🟢 Personal Key ({', '.join(parts)})" if parts else "🟡 Standard Platform Pool"
+
+
 def get_main_keyboard(user):
-    has_key = bool(user.get("custom_gemini_key"))
+    has_key = any(bool(user.get(k)) for k in ("custom_gemini_key", "custom_claude_key", "custom_openai_key"))
     key_indicator = "🔑 BYOK: Active" if has_key else "⚡ Platform Pool Key"
     user_id = user.get("id") or user.get("user_id")
     
@@ -965,8 +986,7 @@ async def main():
         username = event.sender.username or "Creator"
         user = database.get_user(user_id, username)
         
-        has_key = bool(user.get("custom_gemini_key"))
-        key_status = "🟢 Personal Gemini Key (Active)" if has_key else "🟡 Standard Platform Pool"
+        key_status = _describe_byok_status(user)
         
         welcome_text = (
             f"🎬 **Welcome to WP Studio, {username}!**\n\n"
@@ -998,8 +1018,7 @@ async def main():
         username = event.sender.username or "Creator"
         user = database.get_user(user_id, username)
         
-        has_key = bool(user.get("custom_gemini_key"))
-        key_status = "🟢 Personal BYOK Key Active" if has_key else "⚡ Standard Pool Key"
+        key_status = _describe_byok_status(user)
         
         settings_text = (
             f"⚙️ **WP Studio Production Settings**\n\n"
@@ -1298,7 +1317,8 @@ async def main():
                     genre=state["genre"],
                     lead_character=state.get("locked_lead_data"),
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
 
                 if isinstance(concept_res, dict):
@@ -1414,7 +1434,8 @@ async def main():
                     genre=state["genre"],
                     lead_character=state.get("locked_lead_data"),
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
                 if isinstance(concept_res, dict):
                     concepts = concept_res.get("concepts", [])
@@ -1485,7 +1506,8 @@ async def main():
                     length_tier=tier,
                     timezone=state["timezone"],
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
 
                 # 3. Generate 5 Individual Production PDFs
@@ -2418,56 +2440,123 @@ async def main():
         elif data == "menu_models":
             current_model = user.get("selected_model", ai_engine.DEFAULT_MODEL)
             text = (
-                "🧠 **Select Your Gemini AI Engine**\n\n"
-                "WP Studio connects directly to Google DeepMind's flagship Gemini models.\n"
+                "🧠 **Select Your AI Engine**\n\n"
+                "Choose Google Gemini, OpenAI ChatGPT, or Anthropic Claude.\n"
                 f"Current Active: `{current_model}`\n\n"
                 "Select a model below:"
             )
             await event.edit(text, buttons=get_models_keyboard(current_model))
 
         elif data.startswith("set_model_"):
-            new_model = data.replace("set_model_", "")
-            if new_model in ["chatgpt-4o", "claude-3-7-sonnet"]:
-                await event.answer("⏳ Coming Soon! ChatGPT and Claude BYOK integrations are currently in final development.", alert=True)
-                return
+            new_model = data.replace("set_model_", "").strip()
             if new_model in ai_engine.AVAILABLE_MODELS:
-                database.update_user_model(user_id, new_model)
+                provider = ai_engine.get_model_provider(new_model)
+                avail = ai_engine.get_provider_availability(user).get(provider, {})
+                if not avail.get("available") and not database.is_admin(user_id):
+                    reason = avail.get("reason", "API key required.")
+                    await event.answer(f"Requires {provider.upper()} setup: {reason}", alert=True)
+                    prompt_btns = []
+                    if provider == "claude":
+                        prompt_btns.append([Button.inline("🟣 Set Claude API Key", b"byok_set_claude")])
+                    elif provider == "gpt":
+                        prompt_btns.append([Button.inline("🤖 Set OpenAI API Key", b"byok_set_openai")])
+                    elif provider == "gemini":
+                        prompt_btns.append([Button.inline("🟢 Set Gemini API Key", b"byok_set_gemini")])
+                    prompt_btns.append([Button.inline("🔙 Back to Models", b"menu_models"), Button.inline("🏠 Main Menu", b"menu_main")])
+                    await event.edit(
+                        f"⚠️ **Cannot activate `{new_model}` yet**\n\n"
+                        f"Reason: `{reason}`\n\n"
+                        "Tap below to connect your API key first:",
+                        buttons=prompt_btns,
+                    )
+                    return
+
+                database.update_user_model(user_id, new_model, provider)
                 user["selected_model"] = new_model
+                user["selected_provider"] = provider
                 await event.answer(f"Switched model to {new_model}!", alert=True)
                 text = (
-                    "🧠 **AI Engine Updated!**\n\n"
+                    "🧠 **AI Engine Updated & Saved!**\n\n"
                     f"Active Model: `{new_model}`\n\n"
                     "Select another model or return to the main menu:"
                 )
                 await event.edit(text, buttons=get_models_keyboard(new_model))
 
         elif data == "menu_byok":
-            has_key = bool(user.get("custom_gemini_key"))
-            status = "🟢 **Connected**" if has_key else "⚪ **Not Connected (Optional)**"
+            gem_on = "🟢 Connected" if user.get("custom_gemini_key") else "⚪ Platform Pool"
+            cld_on = "🟢 Connected" if user.get("custom_claude_key") else "🔴 Not Set"
+            oai_on = "🟢 Connected" if user.get("custom_openai_key") else "⚪ Not Set"
             text = (
-                "🔑 **BYOK (Bring Your Own Key) Engine [Optional]**\n\n"
-                "For high-volume YouTube automation channels running heavy continuous workloads, you can optionally connect your personal Gemini API key.\n\n"
-                "• **Dedicated Quotas**: Use your own API rate limits for massive workloads.\n"
-                "• **Direct Speed**: No queue times during peak traffic.\n"
-                "• **Flexible**: Use your own key or standard platform pool anytime.\n\n"
-                f"Status: {status}\n\n"
-                "To set or update your key, send:\n"
-                "`/setkey YOUR_GEMINI_API_KEY`\n\n"
-                "To remove your key and revert to the platform pool, click below:"
+                "🔑 **BYOK (Bring Your Own API Keys)**\n\n"
+                "Connect your personal API keys (saved permanently to your cloud profile):\n\n"
+                f"• **Google Gemini:** {gem_on}\n"
+                f"• **Anthropic Claude:** {cld_on}\n"
+                f"• **OpenAI ChatGPT:** {oai_on}\n\n"
+                "Commands also work anytime:\n"
+                "`/setclaude sk-ant-...` · `/setkey YOUR_KEY` · `/setopenai sk-...`\n\n"
+                "Tap a button below to add or remove a key:"
             )
             buttons = [
-                [Button.inline("🗑️ Remove My Key", b"remove_key")] if has_key else [],
-                [Button.inline("🔙 Back to Main Menu", b"menu_main")]
+                [Button.inline("🟣 Set Claude Key", b"byok_set_claude"), Button.inline("🟢 Set Gemini Key", b"byok_set_gemini")],
+                [Button.inline("🤖 Set OpenAI Key", b"byok_set_openai")],
             ]
-            await event.edit(text, buttons=[b for b in buttons if b])
+            rm_row = []
+            if user.get("custom_claude_key"):
+                rm_row.append(Button.inline("🗑️ Clear Claude", b"remove_claude_key"))
+            if user.get("custom_gemini_key"):
+                rm_row.append(Button.inline("🗑️ Clear Gemini", b"remove_key"))
+            if user.get("custom_openai_key"):
+                rm_row.append(Button.inline("🗑️ Clear OpenAI", b"remove_openai_key"))
+            if rm_row:
+                buttons.append(rm_row)
+            buttons.append([Button.inline("🧠 Change AI Model", b"menu_models"), Button.inline("🔙 Main Menu", b"menu_main")])
+            await event.edit(text, buttons=buttons)
+
+        elif data in ("byok_set_claude", "byok_set_gemini", "byok_set_openai"):
+            settings = database.get_system_settings()
+            byok_enabled = settings.get("byok_enabled", "1")
+            if (byok_enabled == "0" or byok_enabled == 0) and not database.is_admin(user_id):
+                await event.answer("BYOK is currently locked by administrator.", alert=True)
+                return
+            prov_key = data.replace("byok_set_", "")
+            USER_STATES[user_id] = {"action": "awaiting_byok_key", "provider": prov_key}
+            hints = {
+                "claude": ("Anthropic Claude", "sk-ant-..."),
+                "gemini": ("Google Gemini", "AIza..."),
+                "openai": ("OpenAI ChatGPT", "sk-..."),
+            }
+            label, example = hints.get(prov_key, ("AI", "YOUR_KEY"))
+            await event.edit(
+                f"🔑 **Paste Your {label} API Key**\n\n"
+                f"Reply to this chat with your key (starts with `{example}`). It will be saved immediately to your cloud profile.",
+                buttons=[[Button.inline("❌ Cancel", b"menu_byok")]],
+            )
 
         elif data == "remove_key":
             database.update_user_key(user_id, "")
             user["custom_gemini_key"] = None
-            await event.answer("Custom API key removed! Reverted to platform pool.", alert=True)
+            await event.answer("Gemini API key removed! Reverted to platform pool.", alert=True)
             await event.edit(
-                "🔑 **Custom key removed.** You are now using the platform pool.",
-                buttons=[[Button.inline("🔙 Back to Main Menu", b"menu_main")]]
+                "🔑 **Gemini key removed.** You are now using the platform pool.",
+                buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
+            )
+
+        elif data == "remove_claude_key":
+            database.update_user_custom_keys(user_id, claude_key="")
+            user["custom_claude_key"] = None
+            await event.answer("Claude API key removed.", alert=True)
+            await event.edit(
+                "🔑 **Claude API key removed.**",
+                buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
+            )
+
+        elif data == "remove_openai_key":
+            database.update_user_custom_keys(user_id, openai_key="")
+            user["custom_openai_key"] = None
+            await event.answer("OpenAI API key removed.", alert=True)
+            await event.edit(
+                "🔑 **OpenAI API key removed.**",
+                buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
             )
 
         elif data == "menu_wallet":
@@ -2793,35 +2882,79 @@ async def main():
         ]
         return text, buttons
 
-    @client.on(events.NewMessage(pattern=r"^/setkey(?:\s+(.+))?"))
-    async def setkey_handler(event):
-        user_id = event.sender_id
-        # Check BYOK lock
+    async def _save_detected_key(event, user_id: int, raw_key: str, forced_provider: str = None):
         settings = database.get_system_settings()
-        byok_enabled = settings.get("byok_enabled", "0")
+        byok_enabled = settings.get("byok_enabled", "1")
         if (byok_enabled == "0" or byok_enabled == 0) and not database.is_admin(user_id):
             await event.respond(
                 "🔒 **BYOK is Locked by Administrator**\n\n"
-                "Personal Gemini API keys are currently disabled on this platform.\n"
+                "Personal API keys are currently disabled on this platform.\n"
                 "Standard platform credits are required for all generations."
             )
             return
 
-        key = event.pattern_match.group(1)
-        if not key or not key.strip():
+        key = (raw_key or "").strip()
+        if not key:
             await event.respond(
-                "⚠️ **Usage:** `/setkey YOUR_GEMINI_API_KEY`\n\n"
-                "Get your key at: https://aistudio.google.com/app/apikey"
+                "⚠️ **Please provide a valid API key.**\n"
+                "Examples: `/setclaude sk-ant-...` or `/setkey AIza...`"
             )
             return
 
-        key = key.strip()
-        database.update_user_key(user_id, key)
+        provider = forced_provider
+        if not provider:
+            if key.startswith("sk-ant-"):
+                provider = "claude"
+            elif key.startswith("sk-"):
+                provider = "openai"
+            else:
+                provider = "gemini"
+
+        if provider == "claude":
+            database.update_user_custom_keys(user_id, claude_key=key)
+            label = "Anthropic Claude"
+        elif provider == "openai":
+            database.update_user_custom_keys(user_id, openai_key=key)
+            label = "OpenAI ChatGPT"
+        else:
+            database.update_user_custom_keys(user_id, gemini_key=key)
+            label = "Google Gemini"
+
         await event.respond(
-            "✅ **Gemini API Key Connected Successfully!**\n\n"
-            "Your personal key will now be used for your heavy automated generation tasks! 🎉",
-            buttons=[[Button.inline("🎬 Start Creating", b"menu_main")]]
+            f"✅ **{label} API Key Saved Successfully!**\n\n"
+            "Your key is saved persistently across both Bot and Mini App. 🎉",
+            buttons=[
+                [Button.inline("🧠 Switch AI Model", b"menu_models")],
+                [Button.inline("🎬 Start Creating", b"menu_main")],
+            ]
         )
+
+    @client.on(events.NewMessage(pattern=r"^/setkey(?:\s+(.+))?"))
+    async def setkey_handler(event):
+        key = event.pattern_match.group(1)
+        if not key or not key.strip():
+            await event.respond(
+                "⚠️ **Usage:** `/setkey YOUR_API_KEY` (supports Gemini `AIza...`, Claude `sk-ant-...`, or OpenAI `sk-...`)\n"
+                "Or use `/setclaude sk-ant-...`"
+            )
+            return
+        await _save_detected_key(event, event.sender_id, key)
+
+    @client.on(events.NewMessage(pattern=r"^/setclaude(?:\s+(.+))?"))
+    async def setclaude_handler(event):
+        key = event.pattern_match.group(1)
+        if not key or not key.strip():
+            await event.respond("⚠️ **Usage:** `/setclaude sk-ant-your-key-here`")
+            return
+        await _save_detected_key(event, event.sender_id, key, forced_provider="claude")
+
+    @client.on(events.NewMessage(pattern=r"^/setopenai(?:\s+(.+))?"))
+    async def setopenai_handler(event):
+        key = event.pattern_match.group(1)
+        if not key or not key.strip():
+            await event.respond("⚠️ **Usage:** `/setopenai sk-your-key-here`")
+            return
+        await _save_detected_key(event, event.sender_id, key, forced_provider="openai")
 
     @client.on(events.NewMessage(pattern=r"^/admin$"))
     async def admin_handler(event):
@@ -3088,6 +3221,13 @@ async def main():
             return
 
         action = state.get("action")
+        if action == "awaiting_byok_key":
+            raw_key = (event.text or "").strip()
+            prov = state.get("provider")
+            USER_STATES.pop(user_id, None)
+            await _save_detected_key(event, user_id, raw_key, forced_provider=prov)
+            return
+
         user = database.get_user(user_id)
         custom_key = user.get("custom_gemini_key")
         model = user.get("selected_model", ai_engine.DEFAULT_MODEL)

@@ -24,14 +24,20 @@ AVAILABLE_MODELS = {
     "gemini-3.5-flash": "Gemini 3.5 Flash (Ultra-Stable)",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite (Fast)",
     "gemini-3.1-pro-preview": "Gemini 3.1 Pro (Deep Reasoning)",
+    "gemini-2.5-flash": "Gemini 2.5 Flash (Balanced)",
     # OpenAI ChatGPT Models
     "gpt-4o": "ChatGPT GPT-4o (High-Intelligence Scripting)",
-    "gpt-4o-mini": "ChatGPT GPT-4o Mini (Fast & Efficient)",
-    "chatgpt-4o": "ChatGPT GPT-4o (High-Intelligence Scripting)",
-    # Anthropic Claude Models (BYOK Only)
-    "claude-3-5-sonnet-20241022": "Claude 3.5 Sonnet (Narrative Depth & Rich Dialogue)",
-    "claude-3-5-haiku-20241022": "Claude 3.5 Haiku (Ultra-Fast Scripting)",
-    "claude-3-7-sonnet": "Claude 3.5 Sonnet (Narrative Depth & Rich Dialogue)"
+    "gpt-4o-mini": "ChatGPT GPT-4o Mini (Fast & Compact)",
+    # Anthropic Claude Models (BYOK)
+    "claude-sonnet-5-5": "Claude Sonnet 5.5 (Narrative Depth & Dialogue)",
+    "claude-haiku-5-5": "Claude Haiku 5.5 (Ultra-Fast Scripting)",
+    "claude-opus-5-5": "Claude Opus 5.5 (Flagship Deep Writing)"
+}
+
+CLAUDE_LEGACY_ALIASES = {
+    "claude-3-5-sonnet-20241022": "claude-sonnet-5-5",
+    "claude-3-7-sonnet": "claude-sonnet-5-5",
+    "claude-3-5-haiku-20241022": "claude-haiku-5-5",
 }
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -122,8 +128,8 @@ def get_provider_availability(user_dict=None) -> dict:
             "provider": "claude",
             "name": "Anthropic Claude",
             "available": claude_avail,
-            "models": ["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"],
-            "default_model": "claude-3-5-sonnet-20241022",
+            "models": ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5"],
+            "default_model": "claude-sonnet-5-5",
             "has_key": claude_has_key,
             "has_user_byok": bool(user_claude and byok_allowed),
             "admin_enabled": claude_admin,
@@ -364,9 +370,8 @@ def generate_ai_completion(
         if not key:
             raise ValueError("This model requires an API key. Please configure your key in Settings or choose another model.")
 
-        actual_model = "claude-3-5-sonnet-20241022"
-        if "haiku" in preferred_model.lower():
-            actual_model = "claude-3-5-haiku-20241022"
+        pref = (preferred_model or "").strip()
+        actual_model = CLAUDE_LEGACY_ALIASES.get(pref.lower(), pref) if pref.lower().startswith("claude-") else "claude-sonnet-5-5"
 
         headers = {
             "x-api-key": key,
@@ -389,6 +394,23 @@ def generate_ai_completion(
 
         with httpx.Client(timeout=180.0) as http_client:
             resp = http_client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+
+            # If a model snapshot ID is retired on Anthropic, query live /v1/models on the same key and retry cleanly
+            if resp.status_code == 404:
+                try:
+                    m_resp = http_client.get(
+                        "https://api.anthropic.com/v1/models",
+                        headers={"x-api-key": key, "anthropic-version": "2023-06-01"},
+                    )
+                    if m_resp.status_code == 200:
+                        live_ids = [m.get("id", "") for m in (m_resp.json().get("data") or []) if m.get("id")]
+                        tier_hint = "haiku" if "haiku" in actual_model.lower() else ("opus" if "opus" in actual_model.lower() else "sonnet")
+                        fallback_id = next((mid for mid in live_ids if tier_hint in mid.lower()), live_ids[0] if live_ids else "")
+                        if fallback_id and fallback_id != actual_model:
+                            payload["model"] = fallback_id
+                            resp = http_client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+                except Exception:
+                    pass
 
         if resp.status_code != 200:
             err_msg = resp.text

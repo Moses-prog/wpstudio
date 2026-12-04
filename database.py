@@ -1,6 +1,9 @@
 import sqlite3
 import os
 import json
+import hmac
+import hashlib
+import base64
 import logging
 from datetime import datetime
 from dotenv import load_dotenv
@@ -329,6 +332,103 @@ def sync_ugc_history_from_supabase(user_id: int = None):
     except Exception as e:
         logger.warning(f"[DB SYNC] Notice during Supabase ugc sync: {e}")
 
+def _byok_cipher_key() -> bytes:
+    seed = "|".join([
+        os.getenv("BOT_TOKEN", ""),
+        os.getenv("RENDER_BRIDGE_SECRET", ""),
+        os.getenv("DEFAULT_GEMINI_API_KEY", ""),
+        "wpstudio-byok-v1",
+    ])
+    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+
+def _protect_byok_payload(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    key = _byok_cipher_key()
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(raw):
+        stream.extend(hashlib.sha256(key + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    cipher = bytes(a ^ b for a, b in zip(raw, stream[:len(raw)]))
+    sig = hmac.new(key, cipher, hashlib.sha256).hexdigest()[:16]
+    return "v1:" + sig + ":" + base64.urlsafe_b64encode(cipher).decode("ascii")
+
+
+def _unprotect_byok_payload(token: str) -> dict:
+    if not token or not isinstance(token, str) or not token.startswith("v1:"):
+        return {}
+    try:
+        _, sig, b64_data = token.split(":", 2)
+        cipher = base64.urlsafe_b64decode(b64_data.encode("ascii"))
+        key = _byok_cipher_key()
+        expected = hmac.new(key, cipher, hashlib.sha256).hexdigest()[:16]
+        if not hmac.compare_digest(sig, expected):
+            return {}
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(cipher):
+            stream.extend(hashlib.sha256(key + counter.to_bytes(4, "big")).digest())
+            counter += 1
+        plain = bytes(a ^ b for a, b in zip(cipher, stream[:len(cipher)]))
+        data = json.loads(plain.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_user_cloud_byok(user_id: int) -> dict:
+    if not supabase_client:
+        return {}
+    try:
+        res = (
+            supabase_client.table("wp_studio_system_settings")
+            .select("setting_value")
+            .eq("setting_key", f"byok_cfg:{int(user_id)}")
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return _unprotect_byok_payload(res.data[0].get("setting_value", ""))
+    except Exception as e:
+        logger.debug(f"[BYOK CLOUD] Read notice for {user_id}: {e}")
+    return {}
+
+
+def _save_user_cloud_byok(user_id: int, patch: dict):
+    if not supabase_client or not patch:
+        return
+    try:
+        cur = _load_user_cloud_byok(user_id)
+        for k, v in patch.items():
+            cur[k] = v
+        now_ts = datetime.utcnow().isoformat()
+        supabase_client.table("wp_studio_system_settings").upsert({
+            "setting_key": f"byok_cfg:{int(user_id)}",
+            "setting_value": _protect_byok_payload(cur),
+            "updated_at": now_ts,
+        }).execute()
+    except Exception as e:
+        logger.warning(f"[BYOK CLOUD] Save notice for {user_id}: {e}")
+
+
+def _infer_provider(model_name: str, explicit_provider: str = None) -> str:
+    if explicit_provider:
+        p = str(explicit_provider).strip().lower()
+        if p in ("openai", "chatgpt"):
+            return "gpt"
+        if p == "anthropic":
+            return "claude"
+        if p in ("gemini", "gpt", "claude"):
+            return p
+    m = (model_name or "").lower()
+    if "claude" in m:
+        return "claude"
+    if "gpt" in m or "openai" in m or "chatgpt" in m:
+        return "gpt"
+    return "gemini"
+
+
 def sync_users_from_supabase():
     """
     Syncs all creators from Supabase cloud into the local SQLite database.
@@ -339,32 +439,57 @@ def sync_users_from_supabase():
     try:
         res = supabase_client.table("wp_studio_users").select("*").execute()
         if res.data:
+            cloud_byok_map = {}
+            try:
+                cfg_res = (
+                    supabase_client.table("wp_studio_system_settings")
+                    .select("setting_key, setting_value")
+                    .like("setting_key", "byok_cfg:%")
+                    .execute()
+                )
+                for crow in (cfg_res.data or []):
+                    sk = str(crow.get("setting_key") or "")
+                    if sk.startswith("byok_cfg:"):
+                        try:
+                            cloud_byok_map[int(sk.split(":", 1)[1])] = _unprotect_byok_payload(crow.get("setting_value", ""))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
             conn = get_connection()
             cursor = conn.cursor()
             for u in res.data:
                 uid = u.get("user_id")
                 if not uid:
                     continue
+                cloud_cfg = cloud_byok_map.get(int(uid), {})
                 username = u.get("username") or "Creator"
                 credits = int(u.get("credits", 20))
                 tier = u.get("tier", "Builder")
                 custom_key = u.get("custom_gemini_key")
-                selected_model = u.get("selected_model", "gemini-3.8-flash")
+                custom_openai_key = u.get("custom_openai_key") if "custom_openai_key" in u else cloud_cfg.get("custom_openai_key")
+                custom_claude_key = u.get("custom_claude_key") if "custom_claude_key" in u else cloud_cfg.get("custom_claude_key")
+                selected_model = u.get("selected_model") or cloud_cfg.get("selected_model") or "gemini-3.8-flash"
+                selected_provider = u.get("selected_provider") or cloud_cfg.get("selected_provider") or _infer_provider(selected_model)
                 stories_created = int(u.get("stories_created", 0))
                 created_at = u.get("created_at") or datetime.utcnow().isoformat()
                 updated_at = u.get("updated_at") or datetime.utcnow().isoformat()
                 cursor.execute("""
-                    INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, selected_model, stories_created, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, selected_model, selected_provider, stories_created, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         username=excluded.username,
                         credits=excluded.credits,
                         tier=excluded.tier,
                         custom_gemini_key=COALESCE(excluded.custom_gemini_key, users.custom_gemini_key),
+                        custom_openai_key=COALESCE(excluded.custom_openai_key, users.custom_openai_key),
+                        custom_claude_key=COALESCE(excluded.custom_claude_key, users.custom_claude_key),
                         selected_model=excluded.selected_model,
+                        selected_provider=excluded.selected_provider,
                         stories_created=excluded.stories_created,
                         updated_at=excluded.updated_at
-                """, (uid, username, credits, tier, custom_key, selected_model, stories_created, created_at, updated_at))
+                """, (uid, username, credits, tier, custom_key, custom_openai_key, custom_claude_key, selected_model, selected_provider, stories_created, created_at, updated_at))
             conn.commit()
             conn.close()
             logger.info(f"[DB SYNC] Successfully loaded {len(res.data)} creators from Supabase Cloud.")
@@ -375,7 +500,7 @@ def sync_users_from_supabase():
 def get_user(user_id: int, username: str = None) -> dict:
     """
     Cloud-First: Reads directly from Supabase so any balance edits in the Supabase dashboard
-    immediately reflect in Telegram. Falls back to local SQLite if offline.
+    immediately reflect in Telegram, while hydrating Claude/OpenAI BYOK keys and active provider cleanly.
     """
     now = datetime.utcnow().isoformat()
     user = None
@@ -403,24 +528,43 @@ def get_user(user_id: int, username: str = None) -> dict:
         except Exception as e:
             logger.warning(f"Supabase read notice, falling back to local cache: {e}")
 
-    # 2. Sync to local SQLite cache
+    # 2. Hydrate optional extended BYOK fields & sync to local SQLite cache
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
     row = cursor.fetchone()
+    row_d = dict(row) if row else {}
 
     if user:
-        if row:
-            row_d = dict(row)
-            if not user.get("custom_openai_key") and row_d.get("custom_openai_key"):
-                user["custom_openai_key"] = row_d.get("custom_openai_key")
-            if not user.get("custom_claude_key") and row_d.get("custom_claude_key"):
-                user["custom_claude_key"] = row_d.get("custom_claude_key")
-            if not user.get("selected_provider") and row_d.get("selected_provider"):
-                user["selected_provider"] = row_d.get("selected_provider")
+        needs_cloud_cfg = (
+            "custom_claude_key" not in user
+            or "custom_openai_key" not in user
+            or "selected_provider" not in user
+            or user.get("custom_claude_key") is None
+            or user.get("custom_openai_key") is None
+        )
+        cloud_cfg = _load_user_cloud_byok(user_id) if needs_cloud_cfg else {}
 
+        if "custom_openai_key" in cloud_cfg:
+            user["custom_openai_key"] = cloud_cfg["custom_openai_key"] or None
+        elif not user.get("custom_openai_key") and row_d.get("custom_openai_key"):
+            user["custom_openai_key"] = row_d.get("custom_openai_key")
+
+        if "custom_claude_key" in cloud_cfg:
+            user["custom_claude_key"] = cloud_cfg["custom_claude_key"] or None
+        elif not user.get("custom_claude_key") and row_d.get("custom_claude_key"):
+            user["custom_claude_key"] = row_d.get("custom_claude_key")
+
+        if not user.get("selected_model") and cloud_cfg.get("selected_model"):
+            user["selected_model"] = cloud_cfg.get("selected_model")
+        if cloud_cfg.get("selected_provider") and "selected_provider" not in user:
+            user["selected_provider"] = cloud_cfg.get("selected_provider")
+        if not user.get("selected_provider"):
+            user["selected_provider"] = row_d.get("selected_provider") or _infer_provider(user.get("selected_model", ""))
+
+        if row:
             cursor.execute("""
-                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=COALESCE(?, custom_openai_key), custom_claude_key=COALESCE(?, custom_claude_key), selected_model=?, selected_provider=COALESCE(?, selected_provider), stories_created=?, updated_at=?
+                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=?, custom_claude_key=?, selected_model=?, selected_provider=?, stories_created=?, updated_at=?
                 WHERE user_id=?
             """, (user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, user_id))
         else:
@@ -513,22 +657,9 @@ def update_user_key(user_id: int, api_key: str):
 
 def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: str = None, claude_key: str = None):
     now = datetime.utcnow().isoformat()
-    clean_gem = gemini_key.strip() if (gemini_key is not None and gemini_key.strip()) else (None if gemini_key is not None else None)
-    clean_gpt = openai_key.strip() if (openai_key is not None and openai_key.strip()) else (None if openai_key is not None else None)
-    clean_claude = claude_key.strip() if (claude_key is not None and claude_key.strip()) else (None if claude_key is not None else None)
-
-    if supabase_client:
-        try:
-            update_data = {"updated_at": now}
-            if gemini_key is not None:
-                update_data["custom_gemini_key"] = clean_gem
-            if openai_key is not None:
-                update_data["custom_openai_key"] = clean_gpt
-            if claude_key is not None:
-                update_data["custom_claude_key"] = clean_claude
-            supabase_client.table("wp_studio_users").update(update_data).eq("user_id", user_id).execute()
-        except Exception:
-            pass
+    clean_gem = gemini_key.strip() if (gemini_key is not None and gemini_key.strip()) else None
+    clean_gpt = openai_key.strip() if (openai_key is not None and openai_key.strip()) else None
+    clean_claude = claude_key.strip() if (claude_key is not None and claude_key.strip()) else None
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -552,25 +683,71 @@ def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: st
     conn.commit()
     conn.close()
 
+    if supabase_client:
+        if gemini_key is not None:
+            try:
+                supabase_client.table("wp_studio_users").update({
+                    "custom_gemini_key": clean_gem,
+                    "updated_at": now,
+                }).eq("user_id", user_id).execute()
+            except Exception as e:
+                logger.warning(f"Supabase Gemini key update notice: {e}")
+
+        ext_patch = {}
+        if openai_key is not None:
+            ext_patch["custom_openai_key"] = clean_gpt or ""
+        if claude_key is not None:
+            ext_patch["custom_claude_key"] = clean_claude or ""
+
+        if ext_patch:
+            # Always mirror encrypted BYOK keys to wp_studio_system_settings so keys persist even before column ALTERs
+            _save_user_cloud_byok(user_id, ext_patch)
+            try:
+                col_update = {"updated_at": now}
+                if openai_key is not None:
+                    col_update["custom_openai_key"] = clean_gpt
+                if claude_key is not None:
+                    col_update["custom_claude_key"] = clean_claude
+                supabase_client.table("wp_studio_users").update(col_update).eq("user_id", user_id).execute()
+            except Exception:
+                pass
+
+
 def update_user_model(user_id: int, model_name: str, provider: str = None):
     now = datetime.utcnow().isoformat()
-    if supabase_client:
-        try:
-            up_dict = {"selected_model": model_name, "updated_at": now}
-            if provider:
-                up_dict["selected_provider"] = provider
-            supabase_client.table("wp_studio_users").update(up_dict).eq("user_id", user_id).execute()
-        except Exception:
-            pass
+    norm_provider = _infer_provider(model_name, provider)
 
     conn = get_connection()
     cursor = conn.cursor()
-    if provider:
-        cursor.execute("UPDATE users SET selected_model = ?, selected_provider = ?, updated_at = ? WHERE user_id = ?", (model_name, provider, now, user_id))
-    else:
-        cursor.execute("UPDATE users SET selected_model = ?, updated_at = ? WHERE user_id = ?", (model_name, now, user_id))
+    cursor.execute(
+        "UPDATE users SET selected_model = ?, selected_provider = ?, updated_at = ? WHERE user_id = ?",
+        (model_name, norm_provider, now, user_id),
+    )
     conn.commit()
     conn.close()
+
+    if supabase_client:
+        # Update core guaranteed selected_model column alone first so missing selected_provider never aborts model save
+        try:
+            supabase_client.table("wp_studio_users").update({
+                "selected_model": model_name,
+                "updated_at": now,
+            }).eq("user_id", user_id).execute()
+        except Exception as e:
+            logger.warning(f"Supabase model update notice: {e}")
+
+        try:
+            supabase_client.table("wp_studio_users").update({
+                "selected_provider": norm_provider,
+                "updated_at": now,
+            }).eq("user_id", user_id).execute()
+        except Exception:
+            pass
+
+        _save_user_cloud_byok(user_id, {
+            "selected_model": model_name,
+            "selected_provider": norm_provider,
+        })
 
 def log_story(user_id: int, title: str, topic: str, style: str, genre: str, duration: str, pdf_path: str = None):
     now = datetime.utcnow().isoformat()

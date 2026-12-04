@@ -10,11 +10,19 @@ CREATE TABLE IF NOT EXISTS public.wp_studio_users (
     credits INTEGER DEFAULT 20,
     tier TEXT DEFAULT 'Builder',
     custom_gemini_key TEXT,
+    custom_openai_key TEXT,
+    custom_claude_key TEXT,
     selected_model TEXT DEFAULT 'gemini-3.8-flash',
+    selected_provider TEXT DEFAULT 'gemini',
     stories_created INTEGER DEFAULT 0,
     created_at TIMESTAMPTZ DEFAULT now(),
     updated_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.wp_studio_users
+    ADD COLUMN IF NOT EXISTS custom_openai_key TEXT,
+    ADD COLUMN IF NOT EXISTS custom_claude_key TEXT,
+    ADD COLUMN IF NOT EXISTS selected_provider TEXT DEFAULT 'gemini';
 
 -- 2. Create wp_studio_jobs table
 CREATE TABLE IF NOT EXISTS public.wp_studio_jobs (

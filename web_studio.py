@@ -33,6 +33,7 @@ PDF_DIR = os.path.join(os.path.dirname(__file__), "generated_pdfs")
 os.makedirs(PDF_DIR, exist_ok=True)
 
 import requests
+import httpx
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 
@@ -589,11 +590,11 @@ def api_user_info():
             "tier": user.get("tier", "Builder"),
             "photo_url": user.get("photo_url"),
             "has_custom_key": bool(user.get("custom_gemini_key")),
-            "custom_key_preview": f"{user.get('custom_gemini_key')[:4]}...{user.get('custom_gemini_key')[-4:]}" if user.get("custom_gemini_key") else None,
+            "custom_key_preview": _mask_api_key(user.get("custom_gemini_key")),
             "has_custom_openai_key": bool(user.get("custom_openai_key")),
-            "custom_openai_key_preview": f"{user.get('custom_openai_key')[:4]}...{user.get('custom_openai_key')[-4:]}" if user.get("custom_openai_key") else None,
+            "custom_openai_key_preview": _mask_api_key(user.get("custom_openai_key")),
             "has_custom_claude_key": bool(user.get("custom_claude_key")),
-            "custom_claude_key_preview": f"{user.get('custom_claude_key')[:4]}...{user.get('custom_claude_key')[-4:]}" if user.get("custom_claude_key") else None,
+            "custom_claude_key_preview": _mask_api_key(user.get("custom_claude_key")),
             "selected_model": user.get("selected_model", sys_settings.get("default_model", ai_engine.DEFAULT_MODEL)),
             "selected_provider": user.get("selected_provider", "gemini"),
             "stories_created": user.get("stories_created", 0),
@@ -625,6 +626,15 @@ def api_user_info():
         }
     })
 
+def _mask_api_key(val: str | None) -> str | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:6]}...{s[-4:]}"
+
+
 @app.route('/api/update_settings', methods=['POST'])
 def api_update_settings():
     user = get_current_user()
@@ -648,16 +658,26 @@ def api_update_settings():
             }), 403
         database.update_user_custom_keys(
             user_id,
-            gemini_key=gemini_k.strip() if gemini_k is not None else None,
-            openai_key=openai_k.strip() if openai_k is not None else None,
-            claude_key=claude_k.strip() if claude_k is not None else None
+            gemini_key=str(gemini_k).strip() if gemini_k is not None else None,
+            openai_key=str(openai_k).strip() if openai_k is not None else None,
+            claude_key=str(claude_k).strip() if claude_k is not None else None
         )
+        # Re-read user with newly saved keys before validating model/provider availability
+        user = database.get_user(user_id)
 
     if "selected_model" in data or "selected_provider" in data:
         model = str(data.get("selected_model", "")).strip() or user.get("selected_model", ai_engine.DEFAULT_MODEL)
-        provider = str(data.get("selected_provider", "")).strip().lower() or ai_engine.get_model_provider(model)
+        raw_prov = str(data.get("selected_provider", "")).strip().lower()
+        if raw_prov in ("openai", "chatgpt"):
+            provider = "gpt"
+        elif raw_prov == "anthropic":
+            provider = "claude"
+        elif raw_prov in ("gemini", "gpt", "claude"):
+            provider = raw_prov
+        else:
+            provider = ai_engine.get_model_provider(model)
 
-        # Check provider availability
+        # Check provider availability against freshly saved user credentials
         avail = ai_engine.get_provider_availability(user).get(provider, {})
         if not avail.get("available") and not database.is_admin(user_id):
             return jsonify({
@@ -672,10 +692,13 @@ def api_update_settings():
         "success": True,
         "credits": refreshed.get("credits", 0),
         "selected_model": refreshed.get("selected_model"),
-        "selected_provider": refreshed.get("selected_provider", "gemini"),
+        "selected_provider": refreshed.get("selected_provider", ai_engine.get_model_provider(refreshed.get("selected_model", ""))),
         "has_custom_key": bool(refreshed.get("custom_gemini_key")),
+        "custom_key_preview": _mask_api_key(refreshed.get("custom_gemini_key")),
         "has_custom_openai_key": bool(refreshed.get("custom_openai_key")),
+        "custom_openai_key_preview": _mask_api_key(refreshed.get("custom_openai_key")),
         "has_custom_claude_key": bool(refreshed.get("custom_claude_key")),
+        "custom_claude_key_preview": _mask_api_key(refreshed.get("custom_claude_key")),
         "providers": ai_engine.get_provider_availability(refreshed)
     })
 
@@ -822,21 +845,17 @@ def api_test_key():
 
         elif provider in ["claude", "anthropic"]:
             with httpx.Client(timeout=12.0) as client:
-                resp = client.post(
-                    "https://api.anthropic.com/v1/messages",
+                resp = client.get(
+                    "https://api.anthropic.com/v1/models",
                     headers={
                         "x-api-key": key,
                         "anthropic-version": "2023-06-01",
                         "content-type": "application/json"
                     },
-                    json={
-                        "model": "claude-3-5-haiku-20241022",
-                        "max_tokens": 10,
-                        "messages": [{"role": "user", "content": "ping"}]
-                    }
                 )
                 if resp.status_code == 200:
-                    return jsonify({"success": True, "message": "Key is valid and authenticated with Anthropic Claude API!"})
+                    count = len(resp.json().get("data") or [])
+                    return jsonify({"success": True, "message": f"Key is valid and authenticated with Anthropic Claude API ({count} models available)!"})
                 else:
                     try:
                         err_msg = resp.json().get("error", {}).get("message", resp.text)
@@ -3119,7 +3138,6 @@ def api_admin_broadcast_telegram():
     sent = 0
     blocked = 0
     failed = 0
-    import requests
     import time
     telegram_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload_text = f"<b>Announcement from WP Studio</b>\n\n{message}"

@@ -4868,7 +4868,10 @@
                             Save OpenAI Key
                         </button>
                         <button id="btn-test-openai" class="btn-secondary" onclick="submitTestApiKey('openai')" style="padding:0 14px;">
-                            Test Key
+                            Test
+                        </button>
+                        <button id="btn-clear-openai" class="btn-secondary" onclick="submitClearApiKey('openai')" style="padding:0 12px; display:none;">
+                            Clear
                         </button>
                     </div>
                 </div>
@@ -4886,7 +4889,10 @@
                             Save Claude Key
                         </button>
                         <button id="btn-test-claude" class="btn-secondary" onclick="submitTestApiKey('claude')" style="padding:0 14px;">
-                            Test Key
+                            Test
+                        </button>
+                        <button id="btn-clear-claude" class="btn-secondary" onclick="submitClearApiKey('claude')" style="padding:0 12px; display:none;">
+                            Clear
                         </button>
                     </div>
                 </div>
@@ -4898,15 +4904,19 @@
                 <select id="settings-sel-model" class="form-input" onchange="submitUpdateModel()">
                     <optgroup label="Google Gemini">
                         <option value="gemini-3.8-flash">Gemini 3.8 Flash (Recommended & Fast)</option>
-                        <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+                        <option value="gemini-3.5-flash">Gemini 3.5 Flash (Ultra-Stable)</option>
+                        <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Fast)</option>
+                        <option value="gemini-3.1-pro-preview">Gemini 3.1 Pro (Deep Reasoning)</option>
+                        <option value="gemini-2.5-flash">Gemini 2.5 Flash (Balanced)</option>
                     </optgroup>
                     <optgroup label="OpenAI ChatGPT">
                         <option value="gpt-4o">GPT-4o (Flagship Model)</option>
                         <option value="gpt-4o-mini">GPT-4o Mini (Fast & Compact)</option>
                     </optgroup>
                     <optgroup label="Claude (Key Required)">
-                        <option value="claude-3-5-sonnet-20241022">Claude 3.5 Sonnet (High Stakes & Depth)</option>
-                        <option value="claude-3-5-haiku-20241022">Claude 3.5 Haiku (Fast & Punchy)</option>
+                        <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (Narrative & Depth)</option>
+                        <option value="claude-haiku-5-5">Claude Haiku 5.5 (Fast & Punchy)</option>
+                        <option value="claude-opus-5-5">Claude Opus 5.5 (Flagship Deep Writing)</option>
                     </optgroup>
                 </select>
             </div>
@@ -5722,10 +5732,25 @@
             document.getElementById('stat-credits').innerText = creditsVal;
             document.getElementById('settings-credits-display').innerText = isUnlimited ? 'Unlimited (VIP Access)' : `${creditsVal} Credits`;
 
-            const modelName = currentUser.selected_model || 'gemini-3.8-flash';
-            document.getElementById('header-model-name').innerText = modelName.replace('gemini-', '');
+            const rawModelName = currentUser.selected_model || 'gemini-3.8-flash';
+            const legacyModelMap = {
+                'claude-3-5-sonnet-20241022': 'claude-sonnet-5-5',
+                'claude-3-7-sonnet': 'claude-sonnet-5-5',
+                'claude-3-5-haiku-20241022': 'claude-haiku-5-5'
+            };
+            const modelName = legacyModelMap[rawModelName] || rawModelName;
+            document.getElementById('header-model-name').innerText = modelName.replace('gemini-', '').replace('claude-', 'claude ');
             document.getElementById('sub-model-name').innerText = modelName;
-            document.getElementById('settings-sel-model').value = modelName;
+            const settingsModelSel = document.getElementById('settings-sel-model');
+            if (settingsModelSel) {
+                if (!Array.from(settingsModelSel.options).some(o => o.value === modelName)) {
+                    const opt = document.createElement('option');
+                    opt.value = modelName;
+                    opt.text = modelName;
+                    settingsModelSel.appendChild(opt);
+                }
+                settingsModelSel.value = modelName;
+            }
 
             const hasKey = currentUser.has_custom_key;
             const chipKey = document.getElementById('chip-key-status');
@@ -5781,25 +5806,48 @@
                 }
             }
 
-            // Update Multi-Provider Status Chips in Settings Modal
+            // Update Multi-Provider Status Chips & Masked Key Indicators in Settings Modal
             const chipGem = document.getElementById('chip-status-gemini');
             const chipOAI = document.getElementById('chip-status-openai');
             const chipCld = document.getElementById('chip-status-claude');
+            const oaiInput = document.getElementById('settings-openai-key');
+            const cldInput = document.getElementById('settings-claude-key');
+            const btnClrOAI = document.getElementById('btn-clear-openai');
+            const btnClrCld = document.getElementById('btn-clear-claude');
+            const provs = studioMeta?.providers || {};
 
             if (chipGem) {
                 chipGem.innerText = currentUser.has_custom_key ? 'CUSTOM KEY' : 'DEFAULT';
                 chipGem.className = currentUser.has_custom_key ? 'chip ready' : 'chip model';
             }
+            if (keyInput && byokAllowed !== false) {
+                keyInput.placeholder = currentUser.has_custom_key
+                    ? `Saved (${currentUser.custom_key_preview || 'Gemini'}) — enter new key to replace`
+                    : 'AIzaSy...';
+            }
             if (chipOAI) {
-                const provs = studioMeta?.providers || {};
-                const oaiAvail = provs.openai?.available;
+                const oaiAvail = (provs.gpt || provs.openai)?.available;
                 chipOAI.innerText = currentUser.has_custom_openai_key ? 'CUSTOM KEY' : (oaiAvail ? 'READY' : 'KEY REQUIRED');
                 chipOAI.className = (currentUser.has_custom_openai_key || oaiAvail) ? 'chip ready' : 'chip danger';
             }
-            if (chipCld) {
-                chipCld.innerText = currentUser.has_custom_claude_key ? 'CUSTOM KEY' : 'KEY REQUIRED';
-                chipCld.className = currentUser.has_custom_claude_key ? 'chip ready' : 'chip danger';
+            if (oaiInput) {
+                oaiInput.placeholder = currentUser.has_custom_openai_key
+                    ? `Saved (${currentUser.custom_openai_key_preview || 'sk-...'}) — enter new key to replace`
+                    : 'sk-...';
             }
+            if (btnClrOAI) btnClrOAI.style.display = currentUser.has_custom_openai_key ? 'inline-block' : 'none';
+
+            if (chipCld) {
+                const cldAvail = provs.claude?.available;
+                chipCld.innerText = currentUser.has_custom_claude_key ? `SAVED (${currentUser.custom_claude_key_preview || 'ACTIVE'})` : (cldAvail ? 'READY' : 'KEY REQUIRED');
+                chipCld.className = (currentUser.has_custom_claude_key || cldAvail) ? 'chip ready' : 'chip danger';
+            }
+            if (cldInput) {
+                cldInput.placeholder = currentUser.has_custom_claude_key
+                    ? `Saved (${currentUser.custom_claude_key_preview || 'sk-ant-...'}) — enter new key to replace`
+                    : 'sk-ant-...';
+            }
+            if (btnClrCld) btnClrCld.style.display = currentUser.has_custom_claude_key ? 'inline-block' : 'none';
 
             // Sync StoryCraft UI
             if (typeof updateStorycraftProviderUI === 'function') {
@@ -10724,16 +10772,27 @@
         }
 
         async function submitSaveApiKey(provider = 'gemini') {
-            let key = '';
+            let inputEl = null;
             let payload = {};
             if (provider === 'gemini') {
-                key = (document.getElementById('settings-api-key')?.value || '').trim();
+                inputEl = document.getElementById('settings-api-key');
+                const key = (inputEl?.value || '').trim();
                 payload.custom_gemini_key = key;
             } else if (provider === 'openai') {
-                key = (document.getElementById('settings-openai-key')?.value || '').trim();
+                inputEl = document.getElementById('settings-openai-key');
+                const key = (inputEl?.value || '').trim();
+                if (!key) {
+                    showToast('Paste your OpenAI API key first (or tap Clear to remove).', false);
+                    return;
+                }
                 payload.custom_openai_key = key;
             } else if (provider === 'claude') {
-                key = (document.getElementById('settings-claude-key')?.value || '').trim();
+                inputEl = document.getElementById('settings-claude-key');
+                const key = (inputEl?.value || '').trim();
+                if (!key) {
+                    showToast('Paste your Claude API key first (or tap Clear to remove).', false);
+                    return;
+                }
                 payload.custom_claude_key = key;
             }
 
@@ -10746,18 +10805,54 @@
                 const d = await res.json();
                 if (d.success) {
                     currentUser.has_custom_key = d.has_custom_key;
+                    currentUser.custom_key_preview = d.custom_key_preview;
                     currentUser.has_custom_openai_key = d.has_custom_openai_key;
+                    currentUser.custom_openai_key_preview = d.custom_openai_key_preview;
                     currentUser.has_custom_claude_key = d.has_custom_claude_key;
+                    currentUser.custom_claude_key_preview = d.custom_claude_key_preview;
                     if (d.providers && studioMeta) {
                         studioMeta.providers = d.providers;
                     }
+                    if (inputEl) inputEl.value = '';
                     renderDashboard();
-                    showToast(`${provider.toUpperCase()} API Key saved!`);
+                    showToast(`${provider.toUpperCase()} API Key saved & synced!`);
                 } else {
                     showToast(d.error || 'Failed to save key', false);
                 }
             } catch (err) {
                 showToast('Error saving API key', false);
+            }
+        }
+
+        async function submitClearApiKey(provider) {
+            const payload = {};
+            if (provider === 'gemini') payload.custom_gemini_key = '';
+            else if (provider === 'openai') payload.custom_openai_key = '';
+            else if (provider === 'claude') payload.custom_claude_key = '';
+            else return;
+
+            try {
+                const res = await fetch('/api/update_settings', {
+                    method: 'POST',
+                    headers: getHeaders(),
+                    body: JSON.stringify(payload)
+                });
+                const d = await res.json();
+                if (d.success) {
+                    currentUser.has_custom_key = d.has_custom_key;
+                    currentUser.custom_key_preview = d.custom_key_preview;
+                    currentUser.has_custom_openai_key = d.has_custom_openai_key;
+                    currentUser.custom_openai_key_preview = d.custom_openai_key_preview;
+                    currentUser.has_custom_claude_key = d.has_custom_claude_key;
+                    currentUser.custom_claude_key_preview = d.custom_claude_key_preview;
+                    if (d.providers && studioMeta) studioMeta.providers = d.providers;
+                    renderDashboard();
+                    showToast(`${provider.toUpperCase()} key removed.`);
+                } else {
+                    showToast(d.error || 'Failed to remove key', false);
+                }
+            } catch (err) {
+                showToast('Error removing key', false);
             }
         }
 
@@ -10794,7 +10889,9 @@
         }
 
         async function submitUpdateModel() {
-            const model = document.getElementById('settings-sel-model').value;
+            const sel = document.getElementById('settings-sel-model');
+            const model = sel.value;
+            const prevModel = currentUser.selected_model || 'gemini-3.8-flash';
             try {
                 const res = await fetch('/api/update_settings', {
                     method: 'POST',
@@ -10805,15 +10902,15 @@
                 if (d.success) {
                     currentUser.selected_model = d.selected_model;
                     currentUser.selected_provider = d.selected_provider;
+                    if (d.providers && studioMeta) studioMeta.providers = d.providers;
                     renderDashboard();
-                    showToast(`Model set to ${model}`);
+                    showToast(`Model saved: ${d.selected_model}`);
                 } else {
                     showToast(d.error || 'Error changing model', false);
-                    if (currentUser.selected_model) {
-                        document.getElementById('settings-sel-model').value = currentUser.selected_model;
-                    }
+                    sel.value = prevModel;
                 }
             } catch (err) {
+                sel.value = prevModel;
                 showToast('Error changing model', false);
             }
         }
@@ -10947,15 +11044,19 @@
         const MODEL_GROUPS = {
             gemini: [
                 { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Recommended & Fast)' },
-                { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' }
+                { id: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (Ultra-Stable)' },
+                { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Fast)' },
+                { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (Deep Reasoning)' },
+                { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Balanced)' }
             ],
             openai: [
                 { id: 'gpt-4o', label: 'GPT-4o (Flagship Model)' },
                 { id: 'gpt-4o-mini', label: 'GPT-4o Mini (Fast & Compact)' }
             ],
             claude: [
-                { id: 'claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet (High Stakes & Depth)' },
-                { id: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku (Fast & Punchy)' }
+                { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5 (High Stakes & Depth)' },
+                { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5 (Fast & Punchy)' },
+                { id: 'claude-opus-5-5', label: 'Claude Opus 5.5 (Flagship Deep Writing)' }
             ]
         };
 
@@ -10964,7 +11065,7 @@
         function updateStorycraftProviderUI() {
             const providers = studioMeta?.providers || {};
             const provGemini = providers.gemini || { available: true };
-            const provOpenAI = providers.openai || { available: false };
+            const provOpenAI = providers.gpt || providers.openai || { available: false };
             const provClaude = providers.claude || { available: false };
 
             const badgeGem = document.getElementById('badge-story-gemini');
@@ -10976,7 +11077,13 @@
             if (badgeCld) badgeCld.innerText = provClaude.available ? 'Active' : 'Setup';
 
             // Determine active provider based on active model
-            const activeModel = currentUser?.selected_model || 'gemini-3.8-flash';
+            const rawModel = currentUser?.selected_model || 'gemini-3.8-flash';
+            const legacyMap = {
+                'claude-3-5-sonnet-20241022': 'claude-sonnet-5-5',
+                'claude-3-7-sonnet': 'claude-sonnet-5-5',
+                'claude-3-5-haiku-20241022': 'claude-haiku-5-5'
+            };
+            const activeModel = legacyMap[rawModel] || rawModel;
             let activeProv = 'gemini';
             if (activeModel.startsWith('gpt-')) activeProv = 'openai';
             else if (activeModel.startsWith('claude-')) activeProv = 'claude';
@@ -11001,11 +11108,11 @@
             const models = MODEL_GROUPS[provider] || MODEL_GROUPS.gemini;
             sel.innerHTML = models.map(m => `<option value="${m.id}">${m.label}</option>`).join('');
 
-            const selected = preselectModel || models[0].id;
+            const selected = (preselectModel && models.some(m => m.id === preselectModel)) ? preselectModel : models[0].id;
             sel.value = selected;
 
             const providers = studioMeta?.providers || {};
-            const pInfo = providers[provider] || {};
+            const pInfo = (provider === 'openai' ? (providers.gpt || providers.openai) : providers[provider]) || {};
 
             if (badge) {
                 if (pInfo.available) {
@@ -11029,11 +11136,7 @@
 
         function selectStorycraftProvider(provider) {
             const providers = studioMeta?.providers || {};
-            const pInfo = providers[provider] || {};
-
-            if (!pInfo.available && !currentUser?.is_admin) {
-                showToast('This engine requires an API key. Please configure it in Settings or select Gemini.', false);
-            }
+            const pInfo = (provider === 'openai' ? (providers.gpt || providers.openai) : providers[provider]) || {};
 
             currentStorycraftProvider = provider;
             ['gemini', 'openai', 'claude'].forEach(p => {
@@ -11042,22 +11145,46 @@
             });
 
             populateStorycraftModels(provider);
+
+            if (!pInfo.available && !currentUser?.is_admin) {
+                showToast('This engine requires an API key. Please configure it in Settings or select Gemini.', false);
+                return;
+            }
+            onStorycraftModelChanged();
         }
 
         async function onStorycraftModelChanged() {
             const sel = document.getElementById('storycraft-sel-model');
             if (!sel) return;
             const newModel = sel.value;
-            currentUser.selected_model = newModel;
-            currentUser.selected_provider = currentStorycraftProvider;
+            const prevModel = currentUser.selected_model || 'gemini-3.8-flash';
+            const prevProvider = currentUser.selected_provider || 'gemini';
 
             try {
-                await fetch('/api/update_settings', {
+                const res = await fetch('/api/update_settings', {
                     method: 'POST',
                     headers: getHeaders(),
                     body: JSON.stringify({ selected_model: newModel, selected_provider: currentStorycraftProvider })
                 });
-            } catch(e) {}
+                const d = await res.json();
+                if (d.success) {
+                    currentUser.selected_model = d.selected_model;
+                    currentUser.selected_provider = d.selected_provider;
+                    if (d.providers && studioMeta) studioMeta.providers = d.providers;
+                    renderDashboard();
+                    showToast(`Active model saved: ${d.selected_model}`);
+                } else {
+                    currentUser.selected_model = prevModel;
+                    currentUser.selected_provider = prevProvider;
+                    updateStorycraftProviderUI();
+                    showToast(d.error || 'Could not switch model', false);
+                }
+            } catch(e) {
+                currentUser.selected_model = prevModel;
+                currentUser.selected_provider = prevProvider;
+                updateStorycraftProviderUI();
+                showToast('Error saving model selection', false);
+            }
         }
 
 // =====================================================================

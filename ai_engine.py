@@ -272,6 +272,24 @@ def generate_with_fallback(client, preferred_model, contents, config, user_api_k
             continue
     raise last_err
 
+def _normalize_ai_images(images: list = None) -> list:
+    normalized = []
+    if not images or not isinstance(images, list):
+        return normalized
+    for item in images:
+        if isinstance(item, dict):
+            raw = item.get("bytes") or item.get("data")
+            mime = item.get("mime_type") or item.get("mime") or "image/jpeg"
+        elif isinstance(item, (bytes, bytearray)):
+            raw = bytes(item)
+            mime = "image/jpeg"
+        else:
+            continue
+        if raw:
+            normalized.append({"bytes": raw, "mime_type": mime})
+    return normalized
+
+
 def generate_ai_completion(
     preferred_model: str,
     system_instruction: str,
@@ -279,20 +297,25 @@ def generate_ai_completion(
     temperature: float = 0.7,
     json_mode: bool = True,
     user_keys: dict = None,
-    user_api_key: str = None
+    user_api_key: str = None,
+    images: list = None,
+    max_output_tokens: int = 65536
 ) -> str:
     """
-    Unified multi-provider AI completion engine:
+    Unified multi-provider AI completion engine (text + multimodal images):
     - Gemini: Uses Google GenAI client with fallback chain.
     - GPT: Uses OpenAI REST API via httpx (respects server key or user BYOK key).
-    - Claude: Uses Anthropic REST API via httpx (strictly requires user BYOK key).
+    - Claude: Uses Anthropic REST API via httpx (respects server/user BYOK key + vision).
     """
     keys = {}
     if isinstance(user_keys, dict):
         keys = dict(user_keys)
     elif user_api_key:
         keys = {"custom_gemini_key": user_api_key}
+    if user_api_key and isinstance(user_keys, dict) and not keys.get("custom_gemini_key"):
+        keys["custom_gemini_key"] = user_api_key
 
+    norm_images = _normalize_ai_images(images)
     provider = get_model_provider(preferred_model)
 
     import database
@@ -316,22 +339,37 @@ def generate_ai_completion(
             raise ValueError("This model requires an API key. Please configure your key in Settings or choose another model.")
 
         actual_model = "gpt-4o"
-        if "mini" in preferred_model.lower():
+        if "mini" in (preferred_model or "").lower():
             actual_model = "gpt-4o-mini"
 
         headers = {
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json"
         }
+        sys_prompt = system_instruction
+        if json_mode and "json" not in (sys_prompt + "\n" + prompt).lower():
+            sys_prompt += "\nRespond with valid JSON only."
+
+        if norm_images:
+            user_content = [{"type": "text", "text": prompt}]
+            for img in norm_images:
+                b64 = base64.b64encode(img["bytes"]).decode("utf-8")
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{img['mime_type']};base64,{b64}"}
+                })
+        else:
+            user_content = prompt
+
         messages = [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": prompt}
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_content}
         ]
         payload = {
             "model": actual_model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": 16384
+            "max_tokens": min(16384, max(1024, int(max_output_tokens or 16384)))
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -382,12 +420,28 @@ def generate_ai_completion(
         if json_mode:
             sys_prompt += "\n\nCRITICAL: Return ONLY valid, parseable JSON conforming strictly to the requested schema. No conversational prose or markdown code fences outside the JSON object."
 
+        if norm_images:
+            user_content = []
+            for img in norm_images:
+                b64 = base64.b64encode(img["bytes"]).decode("utf-8")
+                user_content.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img["mime_type"],
+                        "data": b64,
+                    },
+                })
+            user_content.append({"type": "text", "text": prompt})
+        else:
+            user_content = prompt
+
         payload = {
             "model": actual_model,
-            "max_tokens": 8192,
+            "max_tokens": min(8192, max(1024, int(max_output_tokens or 8192))),
             "system": sys_prompt,
             "messages": [
-                {"role": "user", "content": prompt}
+                {"role": "user", "content": user_content}
             ],
             "temperature": temperature
         }
@@ -431,20 +485,33 @@ def generate_ai_completion(
         if settings.get("model_gemini_enabled", "1") == "0":
             raise ValueError("This model is currently unavailable. Please select another model.")
 
-        gem_key = keys.get("custom_gemini_key")
+        gem_key = keys.get("custom_gemini_key") if byok_allowed else None
+        if is_admin and keys.get("custom_gemini_key"):
+            gem_key = keys.get("custom_gemini_key")
         client = get_client(user_api_key=gem_key)
         config = {
             "system_instruction": system_instruction,
             "temperature": temperature,
-            "max_output_tokens": 65536
+            "max_output_tokens": max_output_tokens or 65536
         }
         if json_mode:
             config["response_mime_type"] = "application/json"
 
+        contents = prompt
+        if norm_images:
+            parts = []
+            for img in norm_images:
+                try:
+                    parts.append(types.Part.from_bytes(data=img["bytes"], mime_type=img["mime_type"]))
+                except Exception as img_err:
+                    logger.warning(f"Failed to attach Gemini image part: {img_err}")
+            parts.append(prompt)
+            contents = parts
+
         response = generate_with_fallback(
             client=client,
             preferred_model=preferred_model,
-            contents=prompt,
+            contents=contents,
             config=config,
             user_api_key=gem_key
         )
@@ -699,6 +766,7 @@ async def refine_frame_prompt_async(
     user_api_key: str = None,
     model_name: str = None,
     enhance: bool = True,
+    user_keys: dict = None,
 ) -> str:
     brief = (raw_prompt or "").strip()
     loc_note = await _lookup_location_note(brief)
@@ -729,6 +797,7 @@ async def refine_frame_prompt_async(
                 prompt=user_prompt,
                 temperature=0.45,
                 json_mode=True,
+                user_keys=user_keys,
                 user_api_key=user_api_key,
             )
             parsed = clean_json_loads(raw_json)
@@ -1074,7 +1143,7 @@ Generate the complete production package with {target_scenes}."""
         )
     return data
 
-async def generate_character_turnaround(character_desc, style="Stylised 3D", reference_image_bytes=None, reference_instruction=None, vision_biometrics=None, user_api_key=None, model_name=None):
+async def generate_character_turnaround(character_desc, style="Stylised 3D", reference_image_bytes=None, reference_instruction=None, vision_biometrics=None, user_api_key=None, model_name=None, user_keys=None):
     """
     Generates an extreme high-intelligence 9-panel 3D character turnaround & model sheet prompt suite
     (matching professional Hollywood & AAA game studio character design specifications):
@@ -1084,7 +1153,6 @@ async def generate_character_turnaround(character_desc, style="Stylised 3D", ref
     - Multimodal Reference Image Analysis Integration (if provided)
     """
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
-    client = get_client(user_api_key)
 
     photo_turnaround = is_photographic_style(style, character_desc, "castcraft")
     loc_note = await _lookup_location_note(character_desc)
@@ -1148,28 +1216,23 @@ Return strictly structured JSON:
     if vision_biometrics:
         prompt_text += f"\n\nLOCKED REFERENCE BIOMETRIC ANCHORS: {vision_biometrics}"
 
-    contents = []
+    images = []
     if reference_image_bytes:
-        try:
-            image_part = types.Part.from_bytes(data=reference_image_bytes, mime_type="image/jpeg")
-            contents.append(image_part)
-        except Exception as img_err:
-            logger.warning(f"Failed to attach image part: {img_err}")
-    contents.append(prompt_text)
+        images.append({"bytes": reference_image_bytes, "mime_type": "image/jpeg"})
 
-    response = await _run_gemini_fallback(
-        client=client,
+    raw_text = await _run_ai_completion(
         preferred_model=model,
-        contents=contents if len(contents) > 1 else prompt_text,
-        config={
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json"
-        },
-        user_api_key=user_api_key
+        system_instruction=system_instruction,
+        prompt=prompt_text,
+        temperature=0.7,
+        json_mode=True,
+        user_keys=user_keys,
+        user_api_key=user_api_key,
+        images=images or None,
     )
-    return clean_json_loads(response.text)
+    return clean_json_loads(raw_text)
 
-async def analyze_reference_image(image_bytes: bytes, instruction: str = "", user_api_key: str = None, model_name: str = None) -> dict:
+async def analyze_reference_image(image_bytes: bytes, instruction: str = "", user_api_key: str = None, model_name: str = None, user_keys: dict = None) -> dict:
     """
     Multimodal Vision Analysis:
     Inspects user's uploaded reference image with extreme high intelligence to extract:
@@ -1180,9 +1243,6 @@ async def analyze_reference_image(image_bytes: bytes, instruction: str = "", use
     - Applies custom user instruction
     """
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
-    client = get_client(user_api_key)
-
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
 
     system_instruction = """
 You are the Lead Visual Forensic & Biometrics Character Artist at WP Studio.
@@ -1230,18 +1290,18 @@ Return strictly structured JSON:
 
     user_prompt = f"Perform forensic biometric and stylistic analysis on this reference image.\nUSER INSTRUCTION: {instruction if instruction else 'Extract full authentic likeness and character continuity markers.'}"
 
-    response = await _run_gemini_fallback(
-        client=client,
+    images = [{"bytes": image_bytes, "mime_type": "image/jpeg"}] if image_bytes else None
+    raw_text = await _run_ai_completion(
         preferred_model=model,
-        contents=[image_part, user_prompt],
-        config={
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json",
-            "temperature": 0.4
-        },
-        user_api_key=user_api_key
+        system_instruction=system_instruction,
+        prompt=user_prompt,
+        temperature=0.4,
+        json_mode=True,
+        user_keys=user_keys,
+        user_api_key=user_api_key,
+        images=images,
     )
-    return clean_json_loads(response.text)
+    return clean_json_loads(raw_text)
 
 async def generate_thumbnail_prompts(
     story_summary: str,
@@ -1255,7 +1315,8 @@ async def generate_thumbnail_prompts(
     writeup_text: str = "",
     include_youtube_logo: bool = True,
     user_api_key: str = None,
-    model_name: str = None
+    model_name: str = None,
+    user_keys: dict = None
 ):
     """
     Master YouTube Packaging & CTR Engine:
@@ -1264,7 +1325,6 @@ async def generate_thumbnail_prompts(
     Guarantees embedded bold writeup typography and official 3D YouTube logo badging directly in the prompts.
     """
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
-    client = get_client(user_api_key)
 
     char_clause = ""
     if lead_character and isinstance(lead_character, dict):
@@ -1363,18 +1423,16 @@ Return strictly structured JSON:
 
 Polish this idea into 3 master-level YouTube thumbnail concepts with exhaustive image prompts according to the creative specifications above."""
 
-    response = await _run_gemini_fallback(
-        client=client,
+    raw_text = await _run_ai_completion(
         preferred_model=model,
-        contents=prompt,
-        config={
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json",
-            "temperature": 0.7
-        },
-        user_api_key=user_api_key
+        system_instruction=system_instruction,
+        prompt=prompt,
+        temperature=0.7,
+        json_mode=True,
+        user_keys=user_keys,
+        user_api_key=user_api_key,
     )
-    return clean_json_loads(response.text)
+    return clean_json_loads(raw_text)
 
 class RenderCooldownError(Exception):
     def __init__(self, remaining_seconds: int):
@@ -2654,7 +2712,8 @@ async def extract_dress_prompt(
     target_style: str = "photorealistic",
     wearer_gender: str = "Unisex",
     user_api_key: str = None,
-    model_name: str = None
+    model_name: str = None,
+    user_keys: dict = None
 ) -> dict:
     """
     Wardrobe & Outfit Consistency Lock Engine (Extract Dress):
@@ -2663,7 +2722,6 @@ async def extract_dress_prompt(
     and returns a structured wardrobe lock + reusable prompt suite for Midjourney, Flux, Kling, and Pixar 3D.
     """
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
-    client = get_client(user_api_key)
 
     system_instruction = (
         "You are an elite Hollywood costume designer, haute couture fashion archivist, and AI prompt engineer. "
@@ -2695,27 +2753,22 @@ async def extract_dress_prompt(
         f"Provide the exact structured JSON response."
     )
 
-    contents = []
+    images = []
     if image_bytes:
-        try:
-            image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg")
-            contents.append(image_part)
-        except Exception as img_err:
-            logger.warning(f"Failed to attach image part: {img_err}")
-    contents.append(prompt_text)
+        images.append({"bytes": image_bytes, "mime_type": mime_type or "image/jpeg"})
 
-    response = await _run_gemini_fallback(
-        client=client,
+    raw_text = await _run_ai_completion(
         preferred_model=model,
-        contents=contents if len(contents) > 1 else prompt_text,
-        config={
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json"
-        },
-        user_api_key=user_api_key
+        system_instruction=system_instruction,
+        prompt=prompt_text,
+        temperature=0.5,
+        json_mode=True,
+        user_keys=user_keys,
+        user_api_key=user_api_key,
+        images=images or None,
     )
 
-    data = clean_json_loads(response.text)
+    data = clean_json_loads(raw_text)
     if not isinstance(data, dict):
         data = {
             "summary": "Custom Extracted Outfit",
@@ -2724,9 +2777,9 @@ async def extract_dress_prompt(
             "fabric_materials": "High-quality textile",
             "color_palette": "Custom colors",
             "key_details": "Tailored finish",
-            "midjourney_prompt": response.text or "Detailed garment",
-            "video_motion_prompt": response.text or "Detailed garment in motion",
-            "pixar_3d_prompt": response.text or "3D stylized garment"
+            "midjourney_prompt": raw_text or "Detailed garment",
+            "video_motion_prompt": raw_text or "Detailed garment in motion",
+            "pixar_3d_prompt": raw_text or "3D stylized garment"
         }
     return data
 
@@ -2757,7 +2810,8 @@ async def generate_ugc_ad(
     creator_image_bytes: bytes = None,
     creator_image_mime: str = "image/jpeg",
     user_api_key: str = None,
-    model_name: str = None
+    model_name: str = None,
+    user_keys: dict = None
 ) -> dict:
     """
     UGC Content & Viral Video Commercial Studio Engine:
@@ -2765,7 +2819,6 @@ async def generate_ugc_ad(
     Supports Standard Mode (Business + Promoters) and Product Marketing Mode (Direct-to-Consumer / E-Commerce).
     """
     model = model_name if model_name in AVAILABLE_MODELS else DEFAULT_MODEL
-    client = get_client(user_api_key)
 
     system_instruction = (
         "You are an elite viral advertising creative director, direct-response copywriter, and AI video prompt engineer "
@@ -2847,41 +2900,29 @@ async def generate_ugc_ad(
         + "Produce the full 6-clip vertical UGC commercial package in strict JSON."
     )
 
-    contents = []
-    # Attach creator image if provided
+    images = []
     if creator_image_bytes:
-        try:
-            part = types.Part.from_bytes(data=creator_image_bytes, mime_type=creator_image_mime or "image/jpeg")
-            contents.append(part)
-        except Exception as e:
-            logger.warning(f"Failed to attach creator image part: {e}")
+        images.append({"bytes": creator_image_bytes, "mime_type": creator_image_mime or "image/jpeg"})
 
-    # Attach product images if provided
     if product_images_data and isinstance(product_images_data, list):
         for img_item in product_images_data[:3]:
-            try:
-                b_data = img_item.get("bytes") if isinstance(img_item, dict) else img_item
-                m_type = img_item.get("mime", "image/jpeg") if isinstance(img_item, dict) else "image/jpeg"
-                if b_data:
-                    p = types.Part.from_bytes(data=b_data, mime_type=m_type)
-                    contents.append(p)
-            except Exception as e:
-                logger.warning(f"Failed to attach product image part: {e}")
+            b_data = img_item.get("bytes") if isinstance(img_item, dict) else img_item
+            m_type = img_item.get("mime", "image/jpeg") if isinstance(img_item, dict) else "image/jpeg"
+            if b_data:
+                images.append({"bytes": b_data, "mime_type": m_type})
 
-    contents.append(prompt_text)
-
-    response = await _run_gemini_fallback(
-        client=client,
+    raw_text = await _run_ai_completion(
         preferred_model=model,
-        contents=contents if len(contents) > 1 else prompt_text,
-        config={
-            "system_instruction": system_instruction,
-            "response_mime_type": "application/json"
-        },
-        user_api_key=user_api_key
+        system_instruction=system_instruction,
+        prompt=prompt_text,
+        temperature=0.7,
+        json_mode=True,
+        user_keys=user_keys,
+        user_api_key=user_api_key,
+        images=images or None,
     )
 
-    data = clean_json_loads(response.text)
+    data = clean_json_loads(raw_text)
     if not isinstance(data, dict) or not data.get("clips"):
         # Graceful fallback builder
         brand = target_name

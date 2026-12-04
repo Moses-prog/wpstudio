@@ -151,6 +151,27 @@ def _describe_byok_status(user: dict) -> str:
     return f"🟢 Personal Key ({', '.join(parts)})" if parts else "🟡 Standard Platform Pool"
 
 
+def _user_has_byok_for_model(user: dict) -> bool:
+    if not user:
+        return False
+    model = user.get("selected_model", ai_engine.DEFAULT_MODEL)
+    provider = ai_engine.get_model_provider(model)
+    sys_settings = database.get_system_settings()
+    uid = user.get("user_id") or user.get("id")
+    byok_allowed = (sys_settings.get("byok_enabled", "1") != "0" or bool(uid and database.is_admin(uid)))
+    if not byok_allowed:
+        return False
+    if provider == "claude":
+        return bool(user.get("custom_claude_key"))
+    if provider in ("gpt", "openai"):
+        return bool(user.get("custom_openai_key"))
+    return bool(user.get("custom_gemini_key"))
+
+
+def _effective_credit_cost(user: dict, base_cost: int) -> int:
+    return 0 if _user_has_byok_for_model(user) else max(0, int(base_cost))
+
+
 def get_main_keyboard(user):
     has_key = any(bool(user.get(k)) for k in ("custom_gemini_key", "custom_claude_key", "custom_openai_key"))
     key_indicator = "🔑 BYOK: Active" if has_key else "⚡ Platform Pool Key"
@@ -1293,16 +1314,18 @@ async def main():
             tier_info = PRICING_TIERS[tier]
             concepts_cost = tier_info["concepts_cost"]
 
-            if user["credits"] < concepts_cost:
+            eff_concepts_cost = _effective_credit_cost(user, concepts_cost)
+            if eff_concepts_cost > 0 and user["credits"] < eff_concepts_cost:
                 await event.respond(
                     f"⚠️ **Insufficient Credits!**\n\n"
-                    f"Generating 10 concepts for {tier} costs **{concepts_cost} credits**.\n"
+                    f"Generating 10 concepts for {tier} costs **{eff_concepts_cost} credits**.\n"
                     f"Your balance: `{user['credits']} Credits`.",
                     buttons=[[Button.inline("💳 View Wallet", b"menu_wallet")]]
                 )
                 return
 
-            database.deduct_credits(user_id, concepts_cost)
+            if eff_concepts_cost > 0:
+                database.deduct_credits(user_id, eff_concepts_cost)
             model = user.get("selected_model", ai_engine.DEFAULT_MODEL)
             custom_key = user.get("custom_gemini_key")
 
@@ -1416,11 +1439,13 @@ async def main():
                 await event.answer("Session expired.", alert=True)
                 return
 
-            if user["credits"] < REGEN_COST:
-                await event.answer(f"Insufficient credits for regeneration ({REGEN_COST} Credits required).", alert=True)
+            eff_regen_cost = _effective_credit_cost(user, REGEN_COST)
+            if eff_regen_cost > 0 and user["credits"] < eff_regen_cost:
+                await event.answer(f"Insufficient credits for regeneration ({eff_regen_cost} Credits required).", alert=True)
                 return
 
-            database.deduct_credits(user_id, REGEN_COST)
+            if eff_regen_cost > 0:
+                database.deduct_credits(user_id, eff_regen_cost)
             model = user.get("selected_model", ai_engine.DEFAULT_MODEL)
             custom_key = user.get("custom_gemini_key")
 
@@ -1474,10 +1499,11 @@ async def main():
             tier_info = PRICING_TIERS[tier]
             pdfs_cost = tier_info["pdfs_cost"]
 
-            if user["credits"] < pdfs_cost:
+            eff_pdfs_cost = _effective_credit_cost(user, pdfs_cost)
+            if eff_pdfs_cost > 0 and user["credits"] < eff_pdfs_cost:
                 await event.respond(
                     f"⚠️ **Insufficient Credits!**\n\n"
-                    f"Dual PDF production for {tier} requires **{pdfs_cost} credits**.\n"
+                    f"Dual PDF production for {tier} requires **{eff_pdfs_cost} credits**.\n"
                     f"Your balance: `{user['credits']} Credits`.",
                     buttons=[[Button.inline("💳 View Wallet", b"menu_wallet")]]
                 )
@@ -1492,8 +1518,9 @@ async def main():
             status_msg = await event.edit("⚡ **Generating, please wait...**")
 
             try:
-                # 1. Deduct Production Fee
-                database.deduct_credits(user_id, pdfs_cost)
+                # 1. Deduct Production Fee (waived for valid BYOK)
+                if eff_pdfs_cost > 0:
+                    database.deduct_credits(user_id, eff_pdfs_cost)
 
                 # 2. AI Full Story Generation
                 story_data = await ai_engine.generate_full_story_package(
@@ -2369,10 +2396,11 @@ async def main():
                 await event.answer("Character not found.", alert=True)
                 return
 
-            if user["credits"] < CASTLOCK_COST:
+            eff_cast_cost = _effective_credit_cost(user, CASTLOCK_COST)
+            if eff_cast_cost > 0 and user["credits"] < eff_cast_cost:
                 await event.respond(
                     "⚠️ **Insufficient Credits!**\n\n"
-                    f"WP CastLock costs **{CASTLOCK_COST} credits**. Your balance is `{user['credits']}` credits.",
+                    f"WP CastLock costs **{eff_cast_cost} credits**. Your balance is `{user['credits']}` credits.",
                     buttons=[[Button.inline("💳 View Wallet", b"menu_wallet")]]
                 )
                 return
@@ -2385,10 +2413,11 @@ async def main():
             user_chars = database.get_user_characters(user_id)
             if user_chars:
                 char = user_chars[0]
-                if user["credits"] < CASTLOCK_COST:
+                eff_cast_cost = _effective_credit_cost(user, CASTLOCK_COST)
+                if eff_cast_cost > 0 and user["credits"] < eff_cast_cost:
                     await event.respond(
                         "⚠️ **Insufficient Credits!**\n\n"
-                        f"WP CastLock costs **{CASTLOCK_COST} credits**. Your balance is `{user['credits']}` credits.",
+                        f"WP CastLock costs **{eff_cast_cost} credits**. Your balance is `{user['credits']}` credits.",
                         buttons=[[Button.inline("💳 View Wallet", b"menu_wallet")]]
                     )
                     return
@@ -2676,7 +2705,8 @@ async def main():
                     reference_instruction=ref_inst,
                     vision_biometrics=ref_bio,
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
             except Exception as ex:
                 logger.warning(f"CastLock AI call warning: {ex}. Running studio compiler fallback...")
@@ -2728,7 +2758,9 @@ async def main():
                     "recommended_midjourney_params": "--ar 9:16 --v 6.1 --stylize 250"
                 }
 
-            database.deduct_credits(user_id, CASTLOCK_COST)
+            eff_cast_cost = _effective_credit_cost(user, CASTLOCK_COST)
+            if eff_cast_cost > 0:
+                database.deduct_credits(user_id, eff_cast_cost)
             import pdf_generator
             pdf_path = pdf_generator.generate_character_forge_pdf(char_data)
             gc.collect()
@@ -3375,7 +3407,8 @@ async def main():
                     image_bytes=img_bytes,
                     instruction=instruction,
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
 
                 ref_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "generated_pdfs", "references")
@@ -3454,9 +3487,10 @@ async def main():
 
         elif action == "awaiting_thumbnail_topic":
             USER_STATES.pop(user_id, None)
-            
-            # Universal Credit Check (2 credits for ClickThumb)
-            if user["credits"] < 2:
+
+            # Universal Credit Check (2 credits for ClickThumb, waived for BYOK)
+            eff_thumb_cost = _effective_credit_cost(user, 2)
+            if eff_thumb_cost > 0 and user["credits"] < eff_thumb_cost:
                 await event.respond(
                     "⚠️ **Insufficient Credits!**\n\n"
                     f"WP ClickThumb costs **2 credits**. Your balance is `{user['credits']}` credits.",
@@ -3465,14 +3499,16 @@ async def main():
                 return
 
             status_msg = await event.respond(f"🖼 **WP ClickThumb is engineering 3 high-CTR concepts with `{model}`...**")
-            
+
             try:
                 thumb_data = await ai_engine.generate_thumbnail_prompts(
                     story_summary=event.text,
                     user_api_key=custom_key,
-                    model_name=model
+                    model_name=model,
+                    user_keys=_build_bot_user_keys(user),
                 )
-                database.deduct_credits(user_id, 2)
+                if eff_thumb_cost > 0:
+                    database.deduct_credits(user_id, eff_thumb_cost)
 
                 msg = "🔥 **Top 3 Viral Thumbnail Concepts:**\n\n"
                 concepts = thumb_data if isinstance(thumb_data, list) else thumb_data.get("thumbnail_concepts", [])

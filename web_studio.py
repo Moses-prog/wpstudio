@@ -558,6 +558,43 @@ def build_user_keys(user: dict) -> dict:
     }
 
 
+def resolve_execution_context(user: dict, requested_model: str = None) -> dict:
+    user_keys = build_user_keys(user)
+    sys_settings = database.get_system_settings()
+    default_model = sys_settings.get("default_model") or ai_engine.DEFAULT_MODEL
+    if default_model not in ai_engine.AVAILABLE_MODELS:
+        default_model = ai_engine.DEFAULT_MODEL
+
+    candidate = str(requested_model or (user or {}).get("selected_model") or default_model).strip()
+    model_name = candidate if candidate in ai_engine.AVAILABLE_MODELS else default_model
+    provider = ai_engine.get_model_provider(model_name)
+
+    providers_status = ai_engine.get_provider_availability(user)
+    avail = providers_status.get(provider, {})
+
+    has_byok = (
+        (provider == "claude" and bool(user_keys.get("custom_claude_key")))
+        or (provider in ("gpt", "openai") and bool(user_keys.get("custom_openai_key")))
+        or (provider == "gemini" and bool(user_keys.get("custom_gemini_key")))
+    )
+    user_id = (user or {}).get("user_id")
+    byok_allowed = (sys_settings.get("byok_enabled", "1") != "0" or bool(user_id and database.is_admin(user_id)))
+    using_byok = bool(has_byok and byok_allowed)
+
+    return {
+        "model_name": model_name,
+        "provider": provider,
+        "available": bool(avail.get("available")),
+        "unavailable_reason": avail.get("reason") or "This model requires an API key. Please configure your key in Settings or choose another model.",
+        "user_keys": user_keys,
+        "sys_settings": sys_settings,
+        "byok_allowed": byok_allowed,
+        "has_byok": has_byok,
+        "using_byok": using_byok,
+        "is_vip": is_user_vip(user) if user else False,
+    }
+
+
 def sanitize_user_error(err) -> str:
     msg = str(err or "").strip()
     if any(k in msg.lower() for k in ["api key", "key required", "not found", "not configured", "requires an api key"]):
@@ -919,15 +956,18 @@ def api_character_forge():
     check_err = check_maintenance_and_feature("character_forge")
     if check_err: return check_err
 
-    custom_key = user.get("custom_gemini_key")
-    model_name = user.get("selected_model", ai_engine.DEFAULT_MODEL)
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
+        return jsonify({"success": False, "error": ctx["unavailable_reason"]}), 400
 
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
+    user_keys = ctx["user_keys"]
+    custom_key = user_keys.get("custom_gemini_key")
+    model_name = ctx["model_name"]
+    sys_settings = ctx["sys_settings"]
     forge_cost = int(sys_settings.get("pricing_forge_cost", 5))
 
-    # Cost calculation: forge_cost unless authorized BYOK
-    cost = 0 if (custom_key and byok_allowed) else forge_cost
+    # Cost calculation: forge_cost unless authorized BYOK or VIP
+    cost = 0 if (ctx["is_vip"] or ctx["using_byok"]) else forge_cost
     if cost > 0 and user.get("credits", 0) < cost:
         return jsonify({"success": False, "error": f"Insufficient credits! Creating a character costs {cost} credits."}), 402
 
@@ -942,7 +982,8 @@ def api_character_forge():
                 image_bytes=image_bytes,
                 instruction=reference_instruction,
                 user_api_key=custom_key,
-                model_name=model_name
+                model_name=model_name,
+                user_keys=user_keys,
             ))
             vision_biometrics = json.dumps(vision_analysis)
         except Exception as img_err:
@@ -973,10 +1014,11 @@ def api_character_forge():
             reference_instruction=reference_instruction,
             vision_biometrics=vision_biometrics,
             user_api_key=custom_key,
-            model_name=model_name
+            model_name=model_name,
+            user_keys=user_keys,
         ))
     except Exception as e:
-        return jsonify({"success": False, "error": f"Generation error: {str(e)}"}), 500
+        return jsonify({"success": False, "error": sanitize_user_error(e)}), 500
 
     # Save to database
     char_record = {
@@ -1066,28 +1108,16 @@ def api_story_concepts():
     tier_cfg = get_active_pricing_tiers().get(length_tier, get_active_pricing_tiers()["Short"])
     concepts_cost = tier_cfg["concepts_cost"]
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    if not avail.get("available"):
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
         return jsonify({
             "success": False,
-            "error": "This model requires an API key. Please configure your key in Settings or choose another model."
+            "error": ctx["unavailable_reason"]
         }), 400
 
-    user_keys = build_user_keys(user)
-    has_byok_for_model = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok_for_model = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok_for_model = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok_for_model = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
-    actual_cost = 0 if (has_byok_for_model and byok_allowed) else concepts_cost
+    model_name = ctx["model_name"]
+    user_keys = ctx["user_keys"]
+    actual_cost = 0 if (ctx["is_vip"] or ctx["using_byok"]) else concepts_cost
 
     if actual_cost > 0 and user.get("credits", 0) < actual_cost:
         return jsonify({
@@ -1186,28 +1216,16 @@ def api_story_generate():
     tier_cfg = get_active_pricing_tiers().get(length_tier, get_active_pricing_tiers()["Short"])
     pdfs_cost = tier_cfg["pdfs_cost"]
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    if not avail.get("available"):
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
         return jsonify({
             "success": False,
-            "error": "This model requires an API key. Please configure your key in Settings or choose another model."
+            "error": ctx["unavailable_reason"]
         }), 400
 
-    user_keys = build_user_keys(user)
-    has_byok_for_model = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok_for_model = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok_for_model = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok_for_model = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
-    actual_cost = 0 if (has_byok_for_model and byok_allowed) else pdfs_cost
+    model_name = ctx["model_name"]
+    user_keys = ctx["user_keys"]
+    actual_cost = 0 if (ctx["is_vip"] or ctx["using_byok"]) else pdfs_cost
 
     if actual_cost > 0 and user.get("credits", 0) < actual_cost:
         return jsonify({
@@ -1545,13 +1563,16 @@ def api_thumbnail_generate():
         except Exception:
             lead_char = None
 
-    custom_key = user.get("custom_gemini_key")
-    model_name = user.get("selected_model", ai_engine.DEFAULT_MODEL)
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
+        return jsonify({"success": False, "error": ctx["unavailable_reason"]}), 400
 
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
+    user_keys = ctx["user_keys"]
+    custom_key = user_keys.get("custom_gemini_key")
+    model_name = ctx["model_name"]
+    sys_settings = ctx["sys_settings"]
     thumb_cost = int(sys_settings.get("pricing_thumb_cost", 3))
-    cost = 0 if (custom_key and byok_allowed) else thumb_cost
+    cost = 0 if (ctx["is_vip"] or ctx["using_byok"]) else thumb_cost
 
     if cost > 0 and user.get("credits", 0) < cost:
         return jsonify({"success": False, "error": f"Insufficient credits! Thumbnails require {cost} credits."}), 402
@@ -1569,7 +1590,8 @@ def api_thumbnail_generate():
             writeup_text=writeup_text,
             include_youtube_logo=include_yt_logo,
             user_api_key=custom_key,
-            model_name=model_name
+            model_name=model_name,
+            user_keys=user_keys,
         ))
         if cost > 0:
             database.deduct_credits(user_id, cost)
@@ -1665,12 +1687,13 @@ def api_story_adapter_estimate():
     # Pacing formula: approximately 50-65 words per visual shot
     est_scenes = max(1, min(80, max(5, round(words / 60)))) if words > 0 else 0
     extra_scenes = max(0, est_scenes - 40)
-    sys_settings = database.get_system_settings()
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    sys_settings = ctx["sys_settings"]
     base_cost = int(sys_settings.get("pricing_adapter_base_cost", 15))
     cost = base_cost + extra_scenes
-    
-    is_vip = is_user_vip(user)
-    if is_vip:
+
+    is_vip = ctx["is_vip"]
+    if is_vip or ctx["using_byok"]:
         cost = 0
 
     return jsonify({
@@ -1678,9 +1701,10 @@ def api_story_adapter_estimate():
         "word_count": words,
         "estimated_scenes": est_scenes,
         "cost": cost,
+        "using_byok": ctx["using_byok"],
         "user_balance": user.get("credits", 0),
         "is_vip": is_vip,
-        "can_afford": (is_vip or user.get("credits", 0) >= cost)
+        "can_afford": (is_vip or ctx["using_byok"] or user.get("credits", 0) >= cost)
     })
 
 @app.route('/api/story_adapter/generate', methods=['POST'])
@@ -1708,31 +1732,20 @@ def api_story_adapter_generate():
     delivery_format = str(data.get("delivery_format", "Dialogue / Narrative")).strip()
     remodel_names = bool(data.get("remodel_names", True))
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    if not avail.get("available"):
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
         return jsonify({
             "success": False,
-            "error": "This model requires an API key. Please configure your key in Settings or choose another model."
+            "error": ctx["unavailable_reason"]
         }), 400
 
-    user_keys = build_user_keys(user)
-    has_byok_for_model = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok_for_model = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok_for_model = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok_for_model = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
+    model_name = ctx["model_name"]
+    user_keys = ctx["user_keys"]
+    sys_settings = ctx["sys_settings"]
 
     # Pricing logic: dynamic base cost (0 for VIP or BYOK)
-    is_vip = is_user_vip(user)
-    is_free = is_vip or (has_byok_for_model and byok_allowed)
+    is_vip = ctx["is_vip"]
+    is_free = is_vip or ctx["using_byok"]
     adapter_base = int(sys_settings.get("pricing_adapter_base_cost", 15))
     cost = adapter_base if not is_free else 0
 
@@ -2092,31 +2105,21 @@ def api_remixcraft_produce():
     visual_filter = str(data.get("visual_filter", "Default")).strip()
     lead_character_id = data.get("lead_character_id")
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    if not avail.get("available"):
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
         return jsonify({
             "success": False,
-            "error": "This model requires an API key. Please configure your key in Settings or choose another model."
+            "error": ctx["unavailable_reason"]
         }), 400
 
-    user_keys = build_user_keys(user)
-    has_byok_for_model = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok_for_model = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok_for_model = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok_for_model = True
+    model_name = ctx["model_name"]
+    user_keys = ctx["user_keys"]
 
     # Pricing: dynamic credits (0 for VIPs or BYOK)
-    is_vip = is_user_vip(user)
-    sys_settings = database.get_system_settings()
-    byok_allowed = sys_settings.get("byok_enabled", "1") == "1"
+    is_vip = ctx["is_vip"]
+    sys_settings = ctx["sys_settings"]
     remix_price = int(sys_settings.get("pricing_remix_cost", 30))
-    cost = 0 if (is_vip or (has_byok_for_model and byok_allowed)) else remix_price
+    cost = 0 if (is_vip or ctx["using_byok"]) else remix_price
 
     if cost > 0 and int(user.get("credits", 0)) < cost:
         return jsonify({
@@ -2395,30 +2398,19 @@ def api_tooncraft_cost():
     else:
         base_cost = standard_toon // 2
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    user_keys = build_user_keys(user)
-    has_byok = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
-    is_vip = is_user_vip(user)
-    is_free = is_vip or (has_byok and byok_allowed)
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    is_vip = ctx["is_vip"]
+    is_free = is_vip or ctx["using_byok"]
     cost = 0 if is_free else base_cost
 
     return jsonify({
         "success": True,
         "cost": cost,
         "base_cost": base_cost,
+        "using_byok": ctx["using_byok"],
         "user_balance": user.get("credits", 0),
         "is_vip": is_vip,
-        "can_afford": (is_vip or user.get("credits", 0) >= cost)
+        "can_afford": (is_vip or ctx["using_byok"] or user.get("credits", 0) >= cost)
     })
 
 @app.route('/api/tooncraft/generate', methods=['POST'])
@@ -2442,27 +2434,16 @@ def api_tooncraft_generate():
     has_dance = bool(data.get("has_dance", True))
     has_interactive = bool(data.get("has_interactive", True))
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    if not avail.get("available"):
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
         return jsonify({
             "success": False,
-            "error": "This model requires an API key. Please configure your key in Settings or choose another model."
+            "error": ctx["unavailable_reason"]
         }), 400
 
-    user_keys = build_user_keys(user)
-    has_byok = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
+    model_name = ctx["model_name"]
+    user_keys = ctx["user_keys"]
+    sys_settings = ctx["sys_settings"]
 
     # Pricing: dynamic based on admin settings
     standard_toon = int(sys_settings.get("pricing_tooncraft_cost", 40))
@@ -2476,8 +2457,8 @@ def api_tooncraft_generate():
     else:
         cost = standard_toon // 2
 
-    is_vip = is_user_vip(user)
-    if is_vip or (has_byok and byok_allowed):
+    is_vip = ctx["is_vip"]
+    if is_vip or ctx["using_byok"]:
         cost = 0
 
     if cost > 0 and user.get("credits", 0) < cost:
@@ -2753,8 +2734,10 @@ def api_render_frame():
     culture = str(data.get("culture", "Auto-Detect from Prompt")).strip() or "Auto-Detect from Prompt"
     enhance_prompt = data.get("enhance_prompt", True) is not False
 
-    custom_key = user.get("custom_gemini_key")
-    model_name = user.get("selected_model", ai_engine.DEFAULT_MODEL)
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    user_keys = ctx["user_keys"]
+    custom_key = user_keys.get("custom_gemini_key")
+    model_name = ctx["model_name"] if ctx["available"] else ai_engine.DEFAULT_MODEL
 
     try:
         refined_prompt = run_async(ai_engine.refine_frame_prompt_async(
@@ -2765,6 +2748,7 @@ def api_render_frame():
             user_api_key=custom_key,
             model_name=model_name,
             enhance=enhance_prompt,
+            user_keys=user_keys,
         ))
         img_bytes = run_async(ai_engine.render_visual_frame(
             prompt=refined_prompt,
@@ -3214,27 +3198,16 @@ def api_podcast_cost():
     sys_settings = database.get_system_settings()
     base_cost = int(sys_settings.get("pricing_podcast_cost", 25))
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    user_keys = build_user_keys(user)
-    has_byok = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
-    is_vip = is_user_vip(user)
-    cost = 0 if (is_vip or (has_byok and byok_allowed)) else base_cost
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    is_vip = ctx["is_vip"]
+    cost = 0 if (is_vip or ctx["using_byok"]) else base_cost
 
     return jsonify({
         "success": True,
         "cost": cost,
+        "using_byok": ctx["using_byok"],
         "is_vip": is_vip,
-        "can_afford": (is_vip or user.get("credits", 0) >= cost)
+        "can_afford": (is_vip or ctx["using_byok"] or user.get("credits", 0) >= cost)
     })
 
 @app.route('/api/podcast/generate', methods=['POST'])
@@ -3261,30 +3234,18 @@ def api_podcast_generate():
     host_1 = data.get("host_1") or {}
     host_2 = data.get("host_2") or {}
 
-    model_name = str(data.get("model_name") or user.get("selected_model", ai_engine.DEFAULT_MODEL)).strip()
-    provider = ai_engine.get_model_provider(model_name)
-    providers_status = ai_engine.get_provider_availability(user)
-    avail = providers_status.get(provider, {})
-    # If chosen model is not available, failover to platform default Gemini model
-    if not avail.get("available"):
-        model_name = ai_engine.DEFAULT_MODEL
-        provider = "gemini"
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
+        return jsonify({"success": False, "error": ctx["unavailable_reason"]}), 400
 
-    user_keys = build_user_keys(user)
-    has_byok = False
-    if provider == "claude" and user_keys.get("custom_claude_key"):
-        has_byok = True
-    elif provider == "openai" and user_keys.get("custom_openai_key"):
-        has_byok = True
-    elif provider == "gemini" and user_keys.get("custom_gemini_key"):
-        has_byok = True
-
-    sys_settings = database.get_system_settings()
-    byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
+    model_name = ctx["model_name"]
+    provider = ctx["provider"]
+    user_keys = ctx["user_keys"]
+    sys_settings = ctx["sys_settings"]
 
     cost = int(sys_settings.get("pricing_podcast_cost", 25))
-    is_vip = is_user_vip(user)
-    if is_vip or (has_byok and byok_allowed):
+    is_vip = ctx["is_vip"]
+    if is_vip or ctx["using_byok"]:
         cost = 0
 
     if cost > 0 and user.get("credits", 0) < cost:
@@ -3310,8 +3271,8 @@ def api_podcast_generate():
                 user_keys=user_keys
             ))
         except Exception as primary_gen_err:
-            # Automatic failover: if user-selected model fails, immediately generate with default Gemini model
-            if model_name != ai_engine.DEFAULT_MODEL:
+            # Automatic failover within Gemini tier only; surface explicit BYOK provider errors directly
+            if provider == "gemini" and model_name != ai_engine.DEFAULT_MODEL:
                 print(f"[PODCAST FAILOVER] Model {model_name} failed ({primary_gen_err}). Failing over to {ai_engine.DEFAULT_MODEL}...")
                 podcast_data = run_async(ai_engine.generate_podcast_package(
                     category=category,
@@ -3326,7 +3287,7 @@ def api_podcast_generate():
                     channel_name=channel_name,
                     host_1=host_1,
                     host_2=host_2,
-                    user_api_key=None,
+                    user_api_key=user_keys.get("custom_gemini_key"),
                     model_name=ai_engine.DEFAULT_MODEL,
                     user_keys=user_keys
                 ))
@@ -3450,11 +3411,13 @@ def api_extract_dress_generate():
     target_style = "photorealistic"
     wearer_gender = "Unisex"
 
+    requested_model = None
     if request.is_json:
         data = request.get_json(silent=True, force=True) or {}
         image_data = str(data.get("image_data") or data.get("image_base64") or "")
         target_style = str(data.get("target_style") or "photorealistic")
         wearer_gender = str(data.get("wearer_gender") or "Unisex")
+        requested_model = data.get("model_name")
         if image_data:
             if "," in image_data:
                 header, b64_part = image_data.split(",", 1)
@@ -3472,28 +3435,33 @@ def api_extract_dress_generate():
             mime_type = file.mimetype or "image/jpeg"
         target_style = request.form.get("target_style", "photorealistic")
         wearer_gender = request.form.get("wearer_gender", "Unisex")
+        requested_model = request.form.get("model_name")
 
     if not image_bytes:
         return jsonify({"success": False, "error": "Please upload a clear garment image."}), 400
 
-    sys_settings = database.get_system_settings()
+    ctx = resolve_execution_context(user, requested_model)
+    if not ctx["available"]:
+        return jsonify({"success": False, "error": ctx["unavailable_reason"]}), 400
+
+    sys_settings = ctx["sys_settings"]
     cost = int(sys_settings.get("pricing_extract_dress_cost", 5))
-    is_vip = is_user_vip(user)
-    if is_vip:
+    if ctx["is_vip"] or ctx["using_byok"]:
         cost = 0
 
     if cost > 0 and user.get("credits", 0) < cost:
         return jsonify({"success": False, "error": f"Insufficient credits! Outfit extraction requires {cost} credits."}), 402
 
     try:
-        user_keys = build_user_keys(user)
+        user_keys = ctx["user_keys"]
         result = run_async(ai_engine.extract_dress_prompt(
             image_bytes=image_bytes,
             mime_type=mime_type,
             target_style=target_style,
             wearer_gender=wearer_gender,
             user_api_key=user_keys.get("custom_gemini_key"),
-            model_name=ai_engine.DEFAULT_MODEL
+            model_name=ctx["model_name"],
+            user_keys=user_keys,
         ))
 
         if cost > 0:
@@ -3524,10 +3492,13 @@ def api_ugc_generate():
     mode = str(data.get("mode", "standard")).strip().lower()
     is_pm = (mode == "product_marketing")
 
-    sys_settings = database.get_system_settings()
+    ctx = resolve_execution_context(user, data.get("model_name"))
+    if not ctx["available"]:
+        return jsonify({"success": False, "error": ctx["unavailable_reason"]}), 400
+
+    sys_settings = ctx["sys_settings"]
     cost = int(sys_settings.get("pricing_ugc_pm_cost", 70)) if is_pm else int(sys_settings.get("pricing_ugc_standard_cost", 30))
-    is_vip = is_user_vip(user)
-    if is_vip:
+    if ctx["is_vip"] or ctx["using_byok"]:
         cost = 0
 
     if cost > 0 and user.get("credits", 0) < cost:
@@ -3570,7 +3541,7 @@ def api_ugc_generate():
             except Exception as e:
                 logger.warning(f"Failed to parse product image: {e}")
 
-    user_keys = build_user_keys(user)
+    user_keys = ctx["user_keys"]
 
     try:
         result = run_async(ai_engine.generate_ugc_ad(
@@ -3599,7 +3570,8 @@ def api_ugc_generate():
             creator_image_bytes=creator_bytes,
             creator_image_mime=creator_mime,
             user_api_key=user_keys.get("custom_gemini_key"),
-            model_name=ai_engine.DEFAULT_MODEL
+            model_name=ctx["model_name"],
+            user_keys=user_keys,
         ))
 
         # Generate the 2 PDFs right away so they are ready for download and saved to history!
@@ -3630,7 +3602,7 @@ def api_ugc_generate():
         if cost > 0:
             database.deduct_credits(user_id, cost)
 
-        rem_credits = user.get("credits", 0) if is_vip else database.get_user(user_id).get("credits", 0)
+        rem_credits = user.get("credits", 0) if ctx["is_vip"] else database.get_user(user_id).get("credits", 0)
         return jsonify({
             "success": True,
             "credits_remaining": rem_credits,

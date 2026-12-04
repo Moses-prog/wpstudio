@@ -6697,6 +6697,14 @@
             reader.readAsDataURL(file);
         }
 
+        function hasByokForSelectedModel(modelOverride = null) {
+            if (!currentUser) return false;
+            const m = String(modelOverride || currentUser.selected_model || 'gemini-3.8-flash').toLowerCase();
+            if (m.startsWith('claude')) return !!currentUser.has_custom_claude_key;
+            if (m.startsWith('gpt') || m.includes('openai') || m.includes('chatgpt')) return !!currentUser.has_custom_openai_key;
+            return !!currentUser.has_custom_key;
+        }
+
         async function submitCharacterForge() {
             const name = document.getElementById('forge-name').value.trim();
             if (!name) {
@@ -6733,7 +6741,8 @@
                 outfitStyle: document.getElementById('forge-outfit').value,
                 artStyle: artStyle,
                 reference_image_b64: referenceImageBase64,
-                reference_instruction: document.getElementById('forge-ref-instruction').value.trim()
+                reference_instruction: document.getElementById('forge-ref-instruction').value.trim(),
+                model_name: (currentUser && currentUser.selected_model) ? currentUser.selected_model : undefined
             };
 
             try {
@@ -6849,7 +6858,8 @@
                 color_mood: colorMood,
                 custom_notes: customNotes,
                 writeup_text: writeupText,
-                include_youtube_logo: includeYtLogo
+                include_youtube_logo: includeYtLogo,
+                model_name: (currentUser && currentUser.selected_model) ? currentUser.selected_model : undefined
             };
 
             try {
@@ -7482,7 +7492,8 @@
             const estScenes = plan.est;
             const extraScenes = Math.max(0, estScenes - 40);
             const isVip = currentUser && (parseInt(currentUser.credits || 0) >= 999999 || currentUser.tier === 'VIP' || currentUser.is_admin);
-            const totalCost = isVip ? 0 : (15 + extraScenes);
+            const usingByok = hasByokForSelectedModel();
+            const totalCost = (isVip || usingByok) ? 0 : (15 + extraScenes);
 
             const scenesEl = document.getElementById('adapter-plan-scenes');
             if (scenesEl) {
@@ -7493,6 +7504,9 @@
             if (priceEl) {
                 if (isVip) {
                     priceEl.innerText = '0 Credits (Unlimited VIP)';
+                    priceEl.style.color = '#30d158';
+                } else if (usingByok) {
+                    priceEl.innerText = '0 Credits (Personal BYOK Key)';
                     priceEl.style.color = '#30d158';
                 } else {
                     priceEl.innerText = `${totalCost} Credits (15 Base${extraScenes > 0 ? ` + ${extraScenes}` : ''})`;
@@ -7523,11 +7537,12 @@
             }
 
             const isVip = currentUser && (parseInt(currentUser.credits || 0) >= 999999 || currentUser.tier === 'VIP' || currentUser.is_admin);
+            const usingByok = hasByokForSelectedModel();
             const plan = getTargetScenesEstimate(adapterState.duration, words);
             const extraScenes = Math.max(0, plan.est - 40);
-            const expectedCost = isVip ? 0 : (15 + extraScenes);
+            const expectedCost = (isVip || usingByok) ? 0 : (15 + extraScenes);
 
-            if (!isVip && currentUser && (currentUser.credits || 0) < expectedCost) {
+            if (!isVip && !usingByok && currentUser && (currentUser.credits || 0) < expectedCost) {
                 showToast(`Insufficient credits! This requires ${expectedCost} credits. Please fund your balance.`, false);
                 return;
             }
@@ -8185,9 +8200,10 @@
             }
 
             const isVip = currentUser && (parseInt(currentUser.credits || 0) >= 999999 || currentUser.tier === 'VIP' || currentUser.is_admin);
-            const cost = isVip ? 0 : 30;
+            const usingByok = hasByokForSelectedModel();
+            const cost = (isVip || usingByok) ? 0 : 30;
 
-            if (!isVip && currentUser && (currentUser.credits || 0) < cost) {
+            if (!isVip && !usingByok && currentUser && (currentUser.credits || 0) < cost) {
                 showToast(`Insufficient credits! Remixcraft production requires 30 credits. Please fund your balance.`, false);
                 return;
             }
@@ -10000,15 +10016,19 @@
 
         async function submitUgc(mode) {
             const isVip = isExtractDressVip();
+            const usingByok = hasByokForSelectedModel();
             const rawCredits = getExtractDressCredits();
-            const cost = (mode === 'product_marketing') ? 70 : 30;
+            const cost = (isVip || usingByok) ? 0 : ((mode === 'product_marketing') ? 70 : 30);
 
-            if (!isVip && rawCredits < cost) {
+            if (!isVip && !usingByok && rawCredits < cost) {
                 showToast(`Insufficient credits! UGC ${mode === 'product_marketing' ? 'Product Marketing' : 'Standard'} requires ${cost} credits.`, false);
                 return;
             }
 
-            let payload = { mode: mode };
+            let payload = {
+                mode: mode,
+                model_name: (currentUser && currentUser.selected_model) ? currentUser.selected_model : undefined
+            };
             if (mode === 'standard') {
                 const bizName = (document.getElementById('ugc-biz-name')?.value || '').trim();
                 const bizDesc = (document.getElementById('ugc-biz-desc')?.value || '').trim();
@@ -10530,8 +10550,9 @@
             }
 
             const isVip = isExtractDressVip();
+            const usingByok = hasByokForSelectedModel();
             const rawCredits = getExtractDressCredits();
-            if (!isVip && rawCredits < 5) {
+            if (!isVip && !usingByok && rawCredits < 5) {
                 showToast('Insufficient credits! Outfit extraction requires 5 credits.', false);
                 return;
             }
@@ -10558,7 +10579,8 @@
                 const payload = {
                     image_data: extractDressState.imageData,
                     target_style: extractDressState.targetStyle,
-                    wearer_gender: extractDressState.wearerGender
+                    wearer_gender: extractDressState.wearerGender,
+                    model_name: (currentUser && currentUser.selected_model) ? currentUser.selected_model : undefined
                 };
 
                 const res = await fetch('/api/extract-dress/generate', {
@@ -10672,7 +10694,8 @@
                 visual_style: document.getElementById('render-style')?.value || 'Live-Action 35mm Photo',
                 lighting: document.getElementById('render-lighting')?.value || 'Auto · Match Scene Light',
                 culture: document.getElementById('render-culture')?.value || 'Auto-Detect from Prompt',
-                enhance_prompt: document.getElementById('render-enhance') ? document.getElementById('render-enhance').checked : true
+                enhance_prompt: document.getElementById('render-enhance') ? document.getElementById('render-enhance').checked : true,
+                model_name: (currentUser && currentUser.selected_model) ? currentUser.selected_model : undefined
             };
 
             try {

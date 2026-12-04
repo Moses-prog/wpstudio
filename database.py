@@ -342,9 +342,20 @@ def _byok_cipher_key() -> bytes:
     return hashlib.sha256(seed.encode("utf-8")).digest()
 
 
+def _byok_cipher_key_v2() -> bytes:
+    supa_url = (os.getenv("SUPABASE_URL", "") or "").strip().rstrip("/")
+    gem_key = (os.getenv("DEFAULT_GEMINI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not supa_url or not gem_key:
+        return b""
+    seed = f"{supa_url}|{gem_key}|wpstudio-byok-v2"
+    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+
 def _protect_byok_payload(payload: dict) -> str:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    key = _byok_cipher_key()
+    key_v2 = _byok_cipher_key_v2()
+    version = "v2" if key_v2 else "v1"
+    key = key_v2 or _byok_cipher_key()
     stream = bytearray()
     counter = 0
     while len(stream) < len(raw):
@@ -352,16 +363,18 @@ def _protect_byok_payload(payload: dict) -> str:
         counter += 1
     cipher = bytes(a ^ b for a, b in zip(raw, stream[:len(raw)]))
     sig = hmac.new(key, cipher, hashlib.sha256).hexdigest()[:16]
-    return "v1:" + sig + ":" + base64.urlsafe_b64encode(cipher).decode("ascii")
+    return f"{version}:{sig}:" + base64.urlsafe_b64encode(cipher).decode("ascii")
 
 
 def _unprotect_byok_payload(token: str) -> dict:
-    if not token or not isinstance(token, str) or not token.startswith("v1:"):
+    if not token or not isinstance(token, str) or (not token.startswith("v1:") and not token.startswith("v2:")):
         return {}
     try:
-        _, sig, b64_data = token.split(":", 2)
+        version, sig, b64_data = token.split(":", 2)
         cipher = base64.urlsafe_b64decode(b64_data.encode("ascii"))
-        key = _byok_cipher_key()
+        key = _byok_cipher_key_v2() if version == "v2" else _byok_cipher_key()
+        if not key:
+            return {}
         expected = hmac.new(key, cipher, hashlib.sha256).hexdigest()[:16]
         if not hmac.compare_digest(sig, expected):
             return {}
@@ -389,7 +402,18 @@ def _load_user_cloud_byok(user_id: int) -> dict:
             .execute()
         )
         if res.data:
-            return _unprotect_byok_payload(res.data[0].get("setting_value", ""))
+            raw_tok = res.data[0].get("setting_value", "")
+            decoded = _unprotect_byok_payload(raw_tok)
+            if decoded and isinstance(raw_tok, str) and raw_tok.startswith("v1:") and _byok_cipher_key_v2():
+                try:
+                    supabase_client.table("wp_studio_system_settings").upsert({
+                        "setting_key": f"byok_cfg:{int(user_id)}",
+                        "setting_value": _protect_byok_payload(decoded),
+                        "updated_at": datetime.utcnow().isoformat(),
+                    }).execute()
+                except Exception:
+                    pass
+            return decoded
     except Exception as e:
         logger.debug(f"[BYOK CLOUD] Read notice for {user_id}: {e}")
     return {}
@@ -694,13 +718,16 @@ def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: st
                 logger.warning(f"Supabase Gemini key update notice: {e}")
 
         ext_patch = {}
+        if gemini_key is not None:
+            ext_patch["custom_gemini_key"] = clean_gem or ""
         if openai_key is not None:
             ext_patch["custom_openai_key"] = clean_gpt or ""
         if claude_key is not None:
             ext_patch["custom_claude_key"] = clean_claude or ""
 
         if ext_patch:
-            # Always mirror encrypted BYOK keys to wp_studio_system_settings so keys persist even before column ALTERs
+            ext_patch["byok_updated_at"] = now
+            # Always mirror encrypted BYOK keys to wp_studio_system_settings so keys persist and sync with website
             _save_user_cloud_byok(user_id, ext_patch)
             try:
                 col_update = {"updated_at": now}

@@ -597,10 +597,27 @@ def resolve_execution_context(user: dict, requested_model: str = None) -> dict:
 
 def sanitize_user_error(err) -> str:
     msg = str(err or "").strip()
-    if any(k in msg.lower() for k in ["api key", "key required", "not found", "not configured", "requires an api key"]):
-        return "This model requires an API key. Please configure your key in Settings or choose another model."
-    if "unavailable" in msg.lower() or "disabled" in msg.lower():
+    low = msg.lower()
+    if any(k in low for k in [
+        "requires an api key",
+        "requires a valid api key",
+        "api key required",
+        "missing api key",
+        "key is missing",
+        "invalid or unauthorized api key",
+        "incorrect api key",
+        "authentication_error",
+        "invalid x-api-key",
+    ]):
+        return "This model requires a valid API key. Please check your key in Settings or choose another model."
+    if "rate limit" in low or "429" in low:
+        return "The selected AI provider is temporarily rate-limited. Please retry in a few seconds."
+    if "credit balance" in low or "billing" in low or "insufficient_quota" in low:
+        return "Your AI provider account reports low credit/quota balance. Please check your provider billing."
+    if "unavailable" in low or "disabled" in low:
         return "This model is currently unavailable. Please select another model."
+    if msg.startswith("AI provider error"):
+        return msg
     return "Generation could not be completed with the selected model. Please try again or switch to Gemini."
 
 

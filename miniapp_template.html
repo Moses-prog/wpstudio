@@ -5589,6 +5589,7 @@
                 const mBody = target.querySelector('.modal-body');
                 if (mBody) mBody.scrollTop = 0;
                 try { tg?.BackButton?.show(); } catch(e){}
+                if (id === 'story' && typeof updateStorycraftProviderUI === 'function') updateStorycraftProviderUI();
                 if (id === 'thumbnail') setTimeout(redrawThumbnailCanvas, 60);
                 if (id === 'story-adapter') { goToAdapterStep(1); onAdapterStoryInput(); }
                 if (id === 'remixcraft') { goToRemixStep(1); populateRemixCastDropdown(); }

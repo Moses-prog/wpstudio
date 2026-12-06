@@ -368,14 +368,18 @@ def generate_ai_completion(
         payload = {
             "model": actual_model,
             "messages": messages,
-            "temperature": temperature,
             "max_tokens": min(16384, max(1024, int(max_output_tokens or 16384)))
         }
+        if not any(tok in actual_model.lower() for tok in ("o1", "o3", "gpt-5")):
+            payload["temperature"] = temperature
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         with httpx.Client(timeout=180.0) as http_client:
             resp = http_client.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
+            if resp.status_code == 400 and "temperature" in payload and "temperature" in resp.text.lower():
+                payload.pop("temperature", None)
+                resp = http_client.post("https://api.openai.com/v1/chat/completions", headers=headers, json=payload)
 
         if resp.status_code != 200:
             err_msg = resp.text
@@ -385,7 +389,11 @@ def generate_ai_completion(
             except Exception:
                 pass
             print(f"[GPT API ERROR] ({resp.status_code}): {err_msg}")
-            raise ValueError("The selected model could not process your request. Please verify your API key in Settings or choose another model.")
+            if resp.status_code in (401, 403):
+                raise ValueError("Invalid or unauthorized API key for this model. Please verify your API key in Settings.")
+            if resp.status_code == 429:
+                raise ValueError("AI provider rate limit reached. Please wait a moment and try again.")
+            raise ValueError(f"AI provider error ({resp.status_code}): {str(err_msg)[:200]}")
 
         data = resp.json()
         return data["choices"][0]["message"]["content"]
@@ -443,8 +451,9 @@ def generate_ai_completion(
             "messages": [
                 {"role": "user", "content": user_content}
             ],
-            "temperature": temperature
         }
+        if "-5" not in actual_model.lower() and not actual_model.lower().endswith("5"):
+            payload["temperature"] = temperature
 
         with httpx.Client(timeout=180.0) as http_client:
             resp = http_client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
@@ -462,9 +471,15 @@ def generate_ai_completion(
                         fallback_id = next((mid for mid in live_ids if tier_hint in mid.lower()), live_ids[0] if live_ids else "")
                         if fallback_id and fallback_id != actual_model:
                             payload["model"] = fallback_id
+                            if "-5" in fallback_id.lower():
+                                payload.pop("temperature", None)
                             resp = http_client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
                 except Exception:
                     pass
+
+            if resp.status_code == 400 and "temperature" in payload and ("temperature" in resp.text.lower() or "deprecated" in resp.text.lower()):
+                payload.pop("temperature", None)
+                resp = http_client.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
 
         if resp.status_code != 200:
             err_msg = resp.text
@@ -474,7 +489,11 @@ def generate_ai_completion(
             except Exception:
                 pass
             print(f"[CLAUDE API ERROR] ({resp.status_code}): {err_msg}")
-            raise ValueError("The selected model could not process your request. Please verify your API key in Settings or choose another model.")
+            if resp.status_code in (401, 403):
+                raise ValueError("Invalid or unauthorized API key for this model. Please verify your API key in Settings.")
+            if resp.status_code == 429:
+                raise ValueError("AI provider rate limit reached. Please wait a moment and try again.")
+            raise ValueError(f"AI provider error ({resp.status_code}): {str(err_msg)[:200]}")
 
         data = resp.json()
         content_blocks = data.get("content", [])

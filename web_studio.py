@@ -454,16 +454,32 @@ def serve_miniapp():
 def health():
     return jsonify({"status": "ok", "service": "wpstudio"}), 200
 
-@app.route('/download_pdf/<path:filename>')
-@app.route('/api/download_pdf/<path:filename>')
-@app.route('/download/<path:filename>')
+@app.route('/download_pdf/<path:filename>', methods=['GET', 'HEAD', 'OPTIONS'])
+@app.route('/api/download_pdf/<path:filename>', methods=['GET', 'HEAD', 'OPTIONS'])
+@app.route('/download/<path:filename>', methods=['GET', 'HEAD', 'OPTIONS'])
 def download_pdf(filename):
+    cors_headers = {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+        'Access-Control-Allow-Headers': 'Range, Content-Type, Accept, Origin',
+        'Access-Control-Expose-Headers': 'Content-Length, Content-Type, Content-Disposition, Accept-Ranges',
+    }
+    if request.method == 'OPTIONS':
+        resp = make_response('', 204)
+        for k, v in cors_headers.items():
+            resp.headers[k] = v
+        return resp
+
     safe_name = os.path.basename(urllib.parse.unquote(filename or ''))
     file_path = os.path.join(PDF_DIR, safe_name)
     if safe_name and os.path.exists(file_path):
         resp = make_response(send_from_directory(PDF_DIR, safe_name, as_attachment=True))
+        resp.headers['Content-Length'] = str(os.path.getsize(file_path))
+        resp.headers['Accept-Ranges'] = 'bytes'
         resp.headers['X-Content-Type-Options'] = 'nosniff'
-        resp.headers['Cache-Control'] = 'private, no-store'
+        resp.headers['Cache-Control'] = 'private, max-age=60'
+        for k, v in cors_headers.items():
+            resp.headers[k] = v
         return resp
     return jsonify({"error": "PDF file not found"}), 404
 

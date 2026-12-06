@@ -5600,13 +5600,8 @@
                         absUrl.startsWith('https://');
                     if (canDownloadFile) {
                         webApp.downloadFile({ url: absUrl, file_name: filename }, (accepted) => {
-                            if (accepted) showToast(`Downloading ${filename}...`, true);
+                            if (accepted) showToast(`Saving ${filename} to your device...`, true);
                         });
-                        return;
-                    }
-                    if (typeof webApp.openLink === 'function' && (webApp.initData || (webApp.platform && webApp.platform !== 'unknown'))) {
-                        webApp.openLink(absUrl, { try_instant_view: false });
-                        showToast('Opening download in external browser...', true);
                         return;
                     }
                 }
@@ -5623,13 +5618,20 @@
                 a.click();
                 document.body.removeChild(a);
                 window.setTimeout(() => window.URL.revokeObjectURL(objUrl), 60000);
-                showToast(`Downloaded ${filename}`, true);
-            } catch (err) {
-                if (webApp && typeof webApp.openLink === 'function') {
-                    webApp.openLink(absUrl, { try_instant_view: false });
-                } else {
-                    showToast(err?.message || 'Could not download PDF.', false);
+
+                if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File !== 'undefined') {
+                    try {
+                        const pdfFile = new File([blob], filename, { type: blob.type || 'application/pdf' });
+                        if (!navigator.canShare || navigator.canShare({ files: [pdfFile] })) {
+                            await navigator.share({ files: [pdfFile], title: filename });
+                        }
+                    } catch (_) {
+                        // Ignore share cancellation or gesture restriction; blob download already ran.
+                    }
                 }
+                showToast(`Saved ${filename}`, true);
+            } catch (err) {
+                showToast(err?.message || 'Could not save PDF to device.', false);
             }
         }
 

@@ -4073,10 +4073,10 @@
                 <div class="form-card" style="background:rgba(245, 158, 11, 0.08); border:1px solid rgba(245, 158, 11, 0.25); margin-bottom:14px;">
                     <div style="font-size:12px; font-weight:700; color:#f59e0b; margin-bottom:8px;">Official Production Deliverables</div>
                     <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">
-                        <a id="ugc-dl-script-btn" href="#" target="_blank" class="btn-cancel" style="display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; text-decoration:none; color:#e5a93c; border-color:#e5a93c; font-size:11.5px; font-weight:700;">
+                        <a id="ugc-dl-script-btn" href="#" onclick="return handleMiniAppPdfClick(event, this);" class="btn-cancel" style="display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; text-decoration:none; color:#e5a93c; border-color:#e5a93c; font-size:11.5px; font-weight:700;">
                             Video Script PDF
                         </a>
-                        <a id="ugc-dl-prompts-btn" href="#" target="_blank" class="btn-cancel" style="display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; text-decoration:none; color:#38bdf8; border-color:#38bdf8; font-size:11.5px; font-weight:700;">
+                        <a id="ugc-dl-prompts-btn" href="#" onclick="return handleMiniAppPdfClick(event, this);" class="btn-cancel" style="display:flex; align-items:center; justify-content:center; gap:6px; padding:10px; text-decoration:none; color:#38bdf8; border-color:#38bdf8; font-size:11.5px; font-weight:700;">
                             AI Prompts PDF
                         </a>
                     </div>
@@ -5571,6 +5571,65 @@
                 }
             } catch(e) {
                 showTelegramAlert("Network error sending PDF to chat.");
+            }
+        }
+
+        function handleMiniAppPdfClick(event, anchorEl) {
+            if (event) event.preventDefault();
+            const href = anchorEl?.getAttribute('href') || '';
+            const suggested = anchorEl?.dataset?.filename || 'wp-studio-document.pdf';
+            if (!href || href === '#') return false;
+            downloadMiniAppPdf(href, suggested);
+            return false;
+        }
+
+        async function downloadMiniAppPdf(rawUrl, suggestedName) {
+            if (!rawUrl || rawUrl === '#') return;
+            const absUrl = /^https?:\/\//i.test(rawUrl)
+                ? rawUrl
+                : `${window.location.origin}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+            const rawTail = decodeURIComponent(absUrl.split('?')[0].split('/').pop() || '');
+            const filename = suggestedName || rawTail || 'wp-studio-document.pdf';
+            const webApp = window.Telegram?.WebApp;
+
+            try {
+                if (webApp) {
+                    const canDownloadFile =
+                        typeof webApp.downloadFile === 'function' &&
+                        (typeof webApp.isVersionAtLeast !== 'function' || webApp.isVersionAtLeast('8.0')) &&
+                        absUrl.startsWith('https://');
+                    if (canDownloadFile) {
+                        webApp.downloadFile({ url: absUrl, file_name: filename }, (accepted) => {
+                            if (accepted) showToast(`Downloading ${filename}...`, true);
+                        });
+                        return;
+                    }
+                    if (typeof webApp.openLink === 'function' && (webApp.initData || (webApp.platform && webApp.platform !== 'unknown'))) {
+                        webApp.openLink(absUrl, { try_instant_view: false });
+                        showToast('Opening download in external browser...', true);
+                        return;
+                    }
+                }
+
+                const res = await fetch(absUrl);
+                if (!res.ok) throw new Error('PDF file not found on server.');
+                const blob = await res.blob();
+                const objUrl = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = objUrl;
+                a.download = filename;
+                a.style.display = 'none';
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                window.setTimeout(() => window.URL.revokeObjectURL(objUrl), 60000);
+                showToast(`Downloaded ${filename}`, true);
+            } catch (err) {
+                if (webApp && typeof webApp.openLink === 'function') {
+                    webApp.openLink(absUrl, { try_instant_view: false });
+                } else {
+                    showToast(err?.message || 'Could not download PDF.', false);
+                }
             }
         }
 
@@ -10145,6 +10204,7 @@
             if (dlScriptBtn) {
                 if (scriptPdfUrl) {
                     dlScriptBtn.href = scriptPdfUrl;
+                    dlScriptBtn.dataset.filename = decodeURIComponent(String(scriptPdfUrl).split('/').pop() || 'adcraft-script.pdf');
                     dlScriptBtn.style.display = 'flex';
                 } else {
                     dlScriptBtn.style.display = 'none';
@@ -10154,6 +10214,7 @@
             if (dlPromptsBtn) {
                 if (promptsPdfUrl) {
                     dlPromptsBtn.href = promptsPdfUrl;
+                    dlPromptsBtn.dataset.filename = decodeURIComponent(String(promptsPdfUrl).split('/').pop() || 'adcraft-prompts.pdf');
                     dlPromptsBtn.style.display = 'flex';
                 } else {
                     dlPromptsBtn.style.display = 'none';
@@ -10309,8 +10370,8 @@
                             </div>
                         </div>
                         <div style="display:flex; gap:6px; margin-top:8px;">
-                            ${item.script_pdf ? `<a href="/api/download_pdf/${encodeURIComponent(item.script_pdf)}" target="_blank" class="btn-cancel" style="flex:1; padding:6px 10px; font-size:10.5px; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:4px; color:#fff;"> Script PDF</a>` : ''}
-                            ${item.prompts_pdf ? `<a href="/api/download_pdf/${encodeURIComponent(item.prompts_pdf)}" target="_blank" class="btn-cancel" style="flex:1; padding:6px 10px; font-size:10.5px; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:4px; color:#f59e0b; border-color:rgba(245,158,11,0.4);"> Prompts PDF</a>` : ''}
+                            ${item.script_pdf ? `<button type="button" data-url="/api/download_pdf/${encodeURIComponent(item.script_pdf)}" data-filename="${escapeForAttr(item.script_pdf)}" onclick="downloadMiniAppPdf(this.dataset.url, this.dataset.filename)" class="btn-cancel" style="flex:1; padding:6px 10px; font-size:10.5px; display:flex; align-items:center; justify-content:center; gap:4px; color:#fff;"> Script PDF</button>` : ''}
+                            ${item.prompts_pdf ? `<button type="button" data-url="/api/download_pdf/${encodeURIComponent(item.prompts_pdf)}" data-filename="${escapeForAttr(item.prompts_pdf)}" onclick="downloadMiniAppPdf(this.dataset.url, this.dataset.filename)" class="btn-cancel" style="flex:1; padding:6px 10px; font-size:10.5px; display:flex; align-items:center; justify-content:center; gap:4px; color:#f59e0b; border-color:rgba(245,158,11,0.4);"> Prompts PDF</button>` : ''}
                             <button type="button" class="btn-cancel" onclick="sendPastUgcToTelegram('${escapeHtml(item.script_pdf || '')}', '${escapeHtml(item.campaign_title || '')}', this)" style="padding:6px 10px; font-size:10.5px; color:#38bdf8; border-color:rgba(56,189,248,0.3);"></button>
                         </div>
                     </div>
@@ -11479,10 +11540,10 @@
 
                         let downloadButtons = '';
                         if (bibleName) {
-                            downloadButtons += `<a href="/download/${encodeURIComponent(bibleName)}" target="_blank" class="btn-sm-action" style="text-decoration:none; display:inline-flex; align-items:center; gap:4px; font-size:10px; padding:4px 8px;">Story Bible</a>`;
+                            downloadButtons += `<button type="button" data-url="/download/${encodeURIComponent(bibleName)}" data-filename="${escapeForAttr(bibleName)}" onclick="downloadMiniAppPdf(this.dataset.url, this.dataset.filename)" class="btn-sm-action" style="display:inline-flex; align-items:center; gap:4px; font-size:10px; padding:4px 8px;">Story Bible</button>`;
                         }
                         if (sceneName) {
-                            downloadButtons += `<a href="/download/${encodeURIComponent(sceneName)}" target="_blank" class="btn-sm-action" style="text-decoration:none; display:inline-flex; align-items:center; gap:4px; font-size:10px; padding:4px 8px;">Prompts PDF</a>`;
+                            downloadButtons += `<button type="button" data-url="/download/${encodeURIComponent(sceneName)}" data-filename="${escapeForAttr(sceneName)}" onclick="downloadMiniAppPdf(this.dataset.url, this.dataset.filename)" class="btn-sm-action" style="display:inline-flex; align-items:center; gap:4px; font-size:10px; padding:4px 8px;">Prompts PDF</button>`;
                         }
 
                         const dateStr = j.created_at ? j.created_at.slice(0, 16).replace('T', ' ') : '';

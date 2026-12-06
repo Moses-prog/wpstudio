@@ -455,11 +455,16 @@ def health():
     return jsonify({"status": "ok", "service": "wpstudio"}), 200
 
 @app.route('/download_pdf/<path:filename>')
+@app.route('/api/download_pdf/<path:filename>')
+@app.route('/download/<path:filename>')
 def download_pdf(filename):
-    safe_name = os.path.basename(filename)
+    safe_name = os.path.basename(urllib.parse.unquote(filename or ''))
     file_path = os.path.join(PDF_DIR, safe_name)
-    if os.path.exists(file_path):
-        return send_from_directory(PDF_DIR, safe_name, as_attachment=True)
+    if safe_name and os.path.exists(file_path):
+        resp = make_response(send_from_directory(PDF_DIR, safe_name, as_attachment=True))
+        resp.headers['X-Content-Type-Options'] = 'nosniff'
+        resp.headers['Cache-Control'] = 'private, no-store'
+        return resp
     return jsonify({"error": "PDF file not found"}), 404
 
 # ============================================================================

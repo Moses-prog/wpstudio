@@ -134,6 +134,14 @@ def init_db():
         cursor.execute("ALTER TABLE users ADD COLUMN higgsfield_video_model TEXT DEFAULT 'higgsfield-ai/dop/standard'")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN website_linked INTEGER DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN website_label TEXT DEFAULT ''")
+    except Exception:
+        pass
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS cast_characters (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -626,6 +634,10 @@ def get_user(user_id: int, username: str = None) -> dict:
             or "higgsfield-ai/dop/standard"
         )
 
+        web_linked, web_label = _resolve_website_link_status(user_id, row_d)
+        user["website_linked"] = web_linked
+        user["website_label"] = web_label
+
         if not user.get("selected_model") and cloud_cfg.get("selected_model"):
             user["selected_model"] = cloud_cfg.get("selected_model")
         if cloud_cfg.get("selected_provider") and "selected_provider" not in user:
@@ -635,14 +647,14 @@ def get_user(user_id: int, username: str = None) -> dict:
 
         if row:
             cursor.execute("""
-                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=?, custom_claude_key=?, custom_higgsfield_key=?, higgsfield_mode=?, higgsfield_image_model=?, higgsfield_video_model=?, selected_model=?, selected_provider=?, stories_created=?, updated_at=?
+                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=?, custom_claude_key=?, custom_higgsfield_key=?, higgsfield_mode=?, higgsfield_image_model=?, higgsfield_video_model=?, website_linked=?, website_label=?, selected_model=?, selected_provider=?, stories_created=?, updated_at=?
                 WHERE user_id=?
-            """, (user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, user_id))
+            """, (user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), 1 if web_linked else 0, web_label, user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, user_id))
         else:
             cursor.execute("""
-                INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, custom_higgsfield_key, higgsfield_mode, higgsfield_image_model, higgsfield_video_model, selected_model, selected_provider, stories_created, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (user_id, user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, now))
+                INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, custom_higgsfield_key, higgsfield_mode, higgsfield_image_model, higgsfield_video_model, website_linked, website_label, selected_model, selected_provider, stories_created, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (user_id, user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), 1 if web_linked else 0, web_label, user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, now))
         conn.commit()
         conn.close()
         return user
@@ -657,6 +669,8 @@ def get_user(user_id: int, username: str = None) -> dict:
         row = cursor.fetchone()
 
     user = dict(row)
+    user["website_linked"] = bool(user.get("website_linked"))
+    user["website_label"] = str(user.get("website_label") or "")
     conn.close()
     return user
 
@@ -1740,6 +1754,47 @@ save_adcraft_history = save_ugc_history
 get_user_adcraft_history = get_user_ugc_history
 
 
+def _resolve_website_link_status(user_id: int, local_row: dict = None) -> tuple[bool, str]:
+    linked = bool((local_row or {}).get("website_linked"))
+    label = str((local_row or {}).get("website_label") or "").strip()
+
+    if not supabase_client:
+        return linked, label
+
+    try:
+        res = (
+            supabase_client.table("wp_studio_system_settings")
+            .select("setting_value")
+            .eq("setting_key", f"website_link:{int(user_id)}")
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            raw_val = res.data[0].get("setting_value") or ""
+            parsed = json.loads(raw_val) if isinstance(raw_val, str) and raw_val.strip().startswith("{") else {}
+            if isinstance(parsed, dict) and "linked" in parsed:
+                return bool(parsed.get("linked")), str(parsed.get("label") or "").strip()
+    except Exception:
+        pass
+
+    # Fallback check for existing links created before website_link:{id} key existed.
+    try:
+        tok_res = (
+            supabase_client.table("wp_studio_link_tokens")
+            .select("status")
+            .eq("tg_user_id", int(user_id))
+            .in_("status", ["completed", "verified"])
+            .limit(1)
+            .execute()
+        )
+        if tok_res.data:
+            return True, label or "WP Studio Website"
+    except Exception:
+        pass
+
+    return linked, label
+
+
 def verify_web_link_token(
     token: str,
     user_id: int,
@@ -1807,6 +1862,14 @@ def verify_web_link_token(
         supabase_client.table("wp_studio_link_tokens").update(
             payload
         ).eq("token", clean_token).eq("status", "pending").execute()
+
+        try:
+            conn = get_connection()
+            conn.execute("UPDATE users SET website_linked = 1 WHERE user_id = ?", (int(user_id),))
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
 
         return {
             "ok": True,

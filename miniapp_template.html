@@ -4788,30 +4788,38 @@
         <div class="modal-body">
             <div class="form-card" id="settings-web-link-card" style="margin-bottom:14px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <div class="form-label" style="margin-bottom:0;">Connect WP Studio Website</div>
+                    <div class="form-label" id="settings-web-link-title" style="margin-bottom:0;">WP Studio Website Connection</div>
                     <span class="chip model" id="settings-web-link-badge" style="font-size:9px;">PAIRING</span>
                 </div>
-                <div class="form-hint" style="margin-bottom:10px;">
-                    Paste the one-time code from the WP Studio website (e.g. WPS-ABCD1234) so your Telegram credits, tier, and active model take over on the web.
+                <div id="web-link-connected-box" style="display:none; margin-top:8px; padding:11px 13px; border-radius:10px; border:1px solid rgba(48,209,88,0.35); background:rgba(48,209,88,0.10);">
+                    <div style="font-size:12px; font-weight:700; color:#86efac;" id="web-link-connected-title">Website Connected</div>
+                    <div style="font-size:11px; color:var(--text-muted); margin-top:3px; line-height:1.45;" id="web-link-connected-sub">
+                        Your Telegram credits, AI model, and BYOK keys are synced automatically with your WP Studio web account.
+                    </div>
                 </div>
-                <input
-                    id="inp-web-link-token"
-                    type="text"
-                    class="form-input"
-                    placeholder="WPS-XXXXXXXX"
-                    autocomplete="off"
-                    autocapitalize="characters"
-                    style="text-transform:uppercase; font-family:monospace; letter-spacing:0.06em;"
-                >
-                <button
-                    type="button"
-                    id="btn-verify-web-link"
-                    class="btn-submit"
-                    onclick="submitWebLinkToken()"
-                    style="margin-top:8px;"
-                >
-                    Verify &amp; Link Website
-                </button>
+                <div id="web-link-input-wrap">
+                    <div class="form-hint" style="margin-bottom:10px;">
+                        Paste the one-time code from the WP Studio website (e.g. WPS-ABCD1234) so your Telegram credits, tier, and active model take over on the web.
+                    </div>
+                    <input
+                        id="inp-web-link-token"
+                        type="text"
+                        class="form-input"
+                        placeholder="WPS-XXXXXXXX"
+                        autocomplete="off"
+                        autocapitalize="characters"
+                        style="text-transform:uppercase; font-family:monospace; letter-spacing:0.06em;"
+                    >
+                    <button
+                        type="button"
+                        id="btn-verify-web-link"
+                        class="btn-submit"
+                        onclick="submitWebLinkToken()"
+                        style="margin-top:8px;"
+                    >
+                        Verify &amp; Link Website
+                    </button>
+                </div>
                 <div id="web-link-feedback" style="display:none; margin-top:10px; font-size:12px; line-height:1.45; border-radius:10px; padding:10px 12px;"></div>
             </div>
 
@@ -5957,6 +5965,41 @@
             }
             if (btnClrHf) btnClrHf.style.display = currentUser.has_custom_higgsfield_key ? 'inline-block' : 'none';
             if (hfModeSel) hfModeSel.value = currentUser.higgsfield_mode || 'auto';
+
+            // Update Website Link Status (Hide code input when already connected)
+            const isWebLinked = Boolean(currentUser.website_linked);
+            const webInputWrap = document.getElementById('web-link-input-wrap');
+            const webConnectedBox = document.getElementById('web-link-connected-box');
+            const webConnectedTitle = document.getElementById('web-link-connected-title');
+            const webConnectedSub = document.getElementById('web-link-connected-sub');
+            const webLinkBadge = document.getElementById('settings-web-link-badge');
+            const headerWebBadge = document.getElementById('badge-web-link');
+            const headerWebText = document.getElementById('header-web-link-text');
+            const subWebLink = document.getElementById('sub-web-link');
+            const chipWebLink = document.getElementById('chip-web-link');
+            const linkedLabel = currentUser.website_label ? `Website Connected · ${currentUser.website_label}` : 'Website Connected';
+
+            if (webInputWrap) webInputWrap.style.display = isWebLinked ? 'none' : 'block';
+            if (webConnectedBox) webConnectedBox.style.display = isWebLinked ? 'block' : 'none';
+            if (webConnectedTitle) webConnectedTitle.innerText = linkedLabel;
+            if (webConnectedSub && currentUser.website_label) {
+                webConnectedSub.innerText = `Synced with ${currentUser.website_label}. Telegram credits, AI models, and BYOK keys sync automatically.`;
+            }
+            if (webLinkBadge) {
+                webLinkBadge.className = isWebLinked ? 'chip ready' : 'chip model';
+                webLinkBadge.innerText = isWebLinked ? 'CONNECTED' : 'PAIRING';
+            }
+            if (headerWebBadge) headerWebBadge.className = isWebLinked ? 'badge credits' : 'badge free';
+            if (headerWebText) headerWebText.innerText = isWebLinked ? 'Website Connected' : 'Link Website';
+            if (subWebLink) {
+                subWebLink.innerText = isWebLinked
+                    ? 'Synced with WP Studio website (credits, models & BYOK active)'
+                    : 'Paste one-time pairing code from WP Studio browser';
+            }
+            if (chipWebLink) {
+                chipWebLink.className = isWebLinked ? 'chip ready' : 'chip model';
+                chipWebLink.innerText = isWebLinked ? 'CONNECTED' : 'LINK';
+            }
 
             // Sync StoryCraft UI
             if (typeof updateStorycraftProviderUI === 'function') {
@@ -11179,7 +11222,9 @@
                     if (headerText) headerText.innerText = 'Website Linked';
                     const sub = document.getElementById('sub-web-link');
                     if (sub) sub.innerText = 'Pairing verified — check WP Studio in your browser';
-                    showToast('Website pairing verified!');
+                    currentUser.website_linked = true;
+                    renderDashboard();
+                    showToast('Website connected!');
                     try { window.Telegram?.WebApp?.HapticFeedback?.notificationOccurred('success'); } catch(e){}
                 } else {
                     const msg = d.error || 'Could not verify pairing code.';

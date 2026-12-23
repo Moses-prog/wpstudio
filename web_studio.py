@@ -675,6 +675,8 @@ def api_user_info():
             "higgsfield_mode": user.get("higgsfield_mode", "auto"),
             "higgsfield_image_model": user.get("higgsfield_image_model", "higgsfield-ai/soul/v2/standard"),
             "higgsfield_video_model": user.get("higgsfield_video_model", "higgsfield-ai/dop/standard"),
+            "website_linked": bool(user.get("website_linked")),
+            "website_label": user.get("website_label") or "",
             "selected_model": user.get("selected_model", sys_settings.get("default_model", ai_engine.DEFAULT_MODEL)),
             "selected_provider": user.get("selected_provider", "gemini"),
             "stories_created": user.get("stories_created", 0),
@@ -894,6 +896,7 @@ def api_web_link_verify():
     if result.get("ok"):
         return jsonify({
             "success": True,
+            "website_linked": True,
             "credits": result.get("credits", 0),
             "tier": result.get("tier", "Builder"),
             "selected_model": result.get("selected_model", "gemini-3.8-flash"),

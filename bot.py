@@ -2520,7 +2520,12 @@ async def main():
             oai_on = "🟢 Connected" if user.get("custom_openai_key") else "⚪ Not Set"
             hf_on = "🟢 Connected" if user.get("custom_higgsfield_key") else "⚪ Not Set"
             hf_mode = str(user.get("higgsfield_mode") or "auto").lower()
-            hf_mode_label = {"auto": "Both (Smart Auto)", "extension": "Chrome Extension Tab", "api": "Official API"}.get(hf_mode, "Both (Smart Auto)")
+            hf_mode_label = {
+                "auto": "Smart Auto (All)",
+                "mcp": "Official MCP (OAuth)",
+                "extension": "Chrome Extension",
+                "api": "Official API",
+            }.get(hf_mode, "Smart Auto (All)")
             text = (
                 "🔑 **BYOK (Bring Your Own API Keys)**\n\n"
                 "Connect your personal API keys (synced across Bot, Mini App & Web Studio):\n\n"
@@ -2537,6 +2542,9 @@ async def main():
                 [Button.inline("🤖 Set OpenAI Key", b"byok_set_openai"), Button.inline("🎬 Set Higgsfield Key", b"byok_set_higgsfield")],
                 [
                     Button.inline(("✓ " if hf_mode == "auto" else "") + "HF: Auto", b"hf_mode_auto"),
+                    Button.inline(("✓ " if hf_mode == "mcp" else "") + "HF: MCP", b"hf_mode_mcp"),
+                ],
+                [
                     Button.inline(("✓ " if hf_mode == "extension" else "") + "HF: Ext", b"hf_mode_extension"),
                     Button.inline(("✓ " if hf_mode == "api" else "") + "HF: API", b"hf_mode_api"),
                 ],
@@ -2555,11 +2563,16 @@ async def main():
             buttons.append([Button.inline("🧠 Change AI Model", b"menu_models"), Button.inline("🔙 Main Menu", b"menu_main")])
             await event.edit(text, buttons=buttons)
 
-        elif data in ("hf_mode_auto", "hf_mode_extension", "hf_mode_api"):
+        elif data in ("hf_mode_auto", "hf_mode_mcp", "hf_mode_extension", "hf_mode_api"):
             new_hf_mode = data.replace("hf_mode_", "")
             database.update_user_higgsfield_prefs(user_id, mode=new_hf_mode)
             user["higgsfield_mode"] = new_hf_mode
-            mode_label = {"auto": "Both (Smart Auto)", "extension": "Chrome Extension Tab", "api": "Official Higgsfield API"}.get(new_hf_mode, new_hf_mode)
+            mode_label = {
+                "auto": "Smart Auto (All)",
+                "mcp": "Official Higgsfield MCP (mcp.higgsfield.ai/mcp)",
+                "extension": "Chrome Extension Tab",
+                "api": "Official Higgsfield API",
+            }.get(new_hf_mode, new_hf_mode)
             await event.answer(f"Higgsfield Mode set to: {mode_label}", alert=True)
             await event.edit(
                 f"🎬 **Higgsfield Mode Updated & Synced!**\n\nActive Mode: `{mode_label}`\nSynced automatically with WP Studio Website & PilotCraft.",

@@ -612,7 +612,7 @@ def get_user(user_id: int, username: str = None) -> dict:
             user["custom_higgsfield_key"] = row_d.get("custom_higgsfield_key")
 
         hf_mode = (cloud_cfg.get("higgsfield_mode") or user.get("higgsfield_mode") or row_d.get("higgsfield_mode") or "auto").strip().lower()
-        user["higgsfield_mode"] = hf_mode if hf_mode in ("auto", "extension", "api") else "auto"
+        user["higgsfield_mode"] = hf_mode if hf_mode in ("auto", "mcp", "extension", "api") else "auto"
         user["higgsfield_image_model"] = (
             cloud_cfg.get("higgsfield_image_model")
             or user.get("higgsfield_image_model")
@@ -806,7 +806,7 @@ def update_user_higgsfield_prefs(
 
     if mode is not None:
         norm_mode = str(mode).strip().lower()
-        if norm_mode not in ("auto", "extension", "api"):
+        if norm_mode not in ("auto", "mcp", "extension", "api"):
             norm_mode = "auto"
         updates.append("higgsfield_mode = ?")
         params.append(norm_mode)

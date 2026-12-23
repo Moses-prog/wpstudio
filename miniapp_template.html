@@ -4920,9 +4920,10 @@
                     <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border-color);">
                         <div style="font-size:11px; font-weight:600; color:var(--text-main); margin-bottom:4px;">Higgsfield Connection Mode (Web &amp; MCP)</div>
                         <select id="settings-higgsfield-mode" class="form-input" onchange="submitUpdateHiggsfieldMode()">
-                            <option value="auto">Both / Smart Auto (Recommended)</option>
+                            <option value="auto">Smart Auto (All Paths — Recommended)</option>
+                            <option value="mcp">Official Higgsfield MCP (OAuth Web Credits — mcp.higgsfield.ai/mcp)</option>
                             <option value="extension">Chrome Extension Only (higgsfield.ai Tab)</option>
-                            <option value="api">Official Higgsfield API Only (BYOK)</option>
+                            <option value="api">Official Higgsfield API Only (BYOK KEY_ID:KEY_SECRET)</option>
                         </select>
                     </div>
                 </div>

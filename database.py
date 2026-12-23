@@ -118,6 +118,22 @@ def init_db():
         cursor.execute("ALTER TABLE users ADD COLUMN selected_provider TEXT DEFAULT 'gemini'")
     except Exception:
         pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN custom_higgsfield_key TEXT")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN higgsfield_mode TEXT DEFAULT 'auto'")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN higgsfield_image_model TEXT DEFAULT 'higgsfield-ai/soul/v2/standard'")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN higgsfield_video_model TEXT DEFAULT 'higgsfield-ai/dop/standard'")
+    except Exception:
+        pass
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS cast_characters (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -494,14 +510,18 @@ def sync_users_from_supabase():
                 custom_key = u.get("custom_gemini_key")
                 custom_openai_key = u.get("custom_openai_key") if "custom_openai_key" in u else cloud_cfg.get("custom_openai_key")
                 custom_claude_key = u.get("custom_claude_key") if "custom_claude_key" in u else cloud_cfg.get("custom_claude_key")
+                custom_higgsfield_key = u.get("custom_higgsfield_key") if "custom_higgsfield_key" in u else cloud_cfg.get("custom_higgsfield_key")
+                higgsfield_mode = u.get("higgsfield_mode") or cloud_cfg.get("higgsfield_mode") or "auto"
+                higgsfield_image_model = u.get("higgsfield_image_model") or cloud_cfg.get("higgsfield_image_model") or "higgsfield-ai/soul/v2/standard"
+                higgsfield_video_model = u.get("higgsfield_video_model") or cloud_cfg.get("higgsfield_video_model") or "higgsfield-ai/dop/standard"
                 selected_model = u.get("selected_model") or cloud_cfg.get("selected_model") or "gemini-3.8-flash"
                 selected_provider = u.get("selected_provider") or cloud_cfg.get("selected_provider") or _infer_provider(selected_model)
                 stories_created = int(u.get("stories_created", 0))
                 created_at = u.get("created_at") or datetime.utcnow().isoformat()
                 updated_at = u.get("updated_at") or datetime.utcnow().isoformat()
                 cursor.execute("""
-                    INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, selected_model, selected_provider, stories_created, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, custom_higgsfield_key, higgsfield_mode, higgsfield_image_model, higgsfield_video_model, selected_model, selected_provider, stories_created, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         username=excluded.username,
                         credits=excluded.credits,
@@ -509,11 +529,15 @@ def sync_users_from_supabase():
                         custom_gemini_key=COALESCE(excluded.custom_gemini_key, users.custom_gemini_key),
                         custom_openai_key=COALESCE(excluded.custom_openai_key, users.custom_openai_key),
                         custom_claude_key=COALESCE(excluded.custom_claude_key, users.custom_claude_key),
+                        custom_higgsfield_key=COALESCE(excluded.custom_higgsfield_key, users.custom_higgsfield_key),
+                        higgsfield_mode=COALESCE(excluded.higgsfield_mode, users.higgsfield_mode),
+                        higgsfield_image_model=COALESCE(excluded.higgsfield_image_model, users.higgsfield_image_model),
+                        higgsfield_video_model=COALESCE(excluded.higgsfield_video_model, users.higgsfield_video_model),
                         selected_model=excluded.selected_model,
                         selected_provider=excluded.selected_provider,
                         stories_created=excluded.stories_created,
                         updated_at=excluded.updated_at
-                """, (uid, username, credits, tier, custom_key, custom_openai_key, custom_claude_key, selected_model, selected_provider, stories_created, created_at, updated_at))
+                """, (uid, username, credits, tier, custom_key, custom_openai_key, custom_claude_key, custom_higgsfield_key, higgsfield_mode, higgsfield_image_model, higgsfield_video_model, selected_model, selected_provider, stories_created, created_at, updated_at))
             conn.commit()
             conn.close()
             logger.info(f"[DB SYNC] Successfully loaded {len(res.data)} creators from Supabase Cloud.")
@@ -563,9 +587,12 @@ def get_user(user_id: int, username: str = None) -> dict:
         needs_cloud_cfg = (
             "custom_claude_key" not in user
             or "custom_openai_key" not in user
+            or "custom_higgsfield_key" not in user
+            or "higgsfield_mode" not in user
             or "selected_provider" not in user
             or user.get("custom_claude_key") is None
             or user.get("custom_openai_key") is None
+            or user.get("custom_higgsfield_key") is None
         )
         cloud_cfg = _load_user_cloud_byok(user_id) if needs_cloud_cfg else {}
 
@@ -579,6 +606,26 @@ def get_user(user_id: int, username: str = None) -> dict:
         elif not user.get("custom_claude_key") and row_d.get("custom_claude_key"):
             user["custom_claude_key"] = row_d.get("custom_claude_key")
 
+        if "custom_higgsfield_key" in cloud_cfg:
+            user["custom_higgsfield_key"] = cloud_cfg["custom_higgsfield_key"] or None
+        elif not user.get("custom_higgsfield_key") and row_d.get("custom_higgsfield_key"):
+            user["custom_higgsfield_key"] = row_d.get("custom_higgsfield_key")
+
+        hf_mode = (cloud_cfg.get("higgsfield_mode") or user.get("higgsfield_mode") or row_d.get("higgsfield_mode") or "auto").strip().lower()
+        user["higgsfield_mode"] = hf_mode if hf_mode in ("auto", "extension", "api") else "auto"
+        user["higgsfield_image_model"] = (
+            cloud_cfg.get("higgsfield_image_model")
+            or user.get("higgsfield_image_model")
+            or row_d.get("higgsfield_image_model")
+            or "higgsfield-ai/soul/v2/standard"
+        )
+        user["higgsfield_video_model"] = (
+            cloud_cfg.get("higgsfield_video_model")
+            or user.get("higgsfield_video_model")
+            or row_d.get("higgsfield_video_model")
+            or "higgsfield-ai/dop/standard"
+        )
+
         if not user.get("selected_model") and cloud_cfg.get("selected_model"):
             user["selected_model"] = cloud_cfg.get("selected_model")
         if cloud_cfg.get("selected_provider") and "selected_provider" not in user:
@@ -588,14 +635,14 @@ def get_user(user_id: int, username: str = None) -> dict:
 
         if row:
             cursor.execute("""
-                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=?, custom_claude_key=?, selected_model=?, selected_provider=?, stories_created=?, updated_at=?
+                UPDATE users SET username=?, credits=?, tier=?, custom_gemini_key=?, custom_openai_key=?, custom_claude_key=?, custom_higgsfield_key=?, higgsfield_mode=?, higgsfield_image_model=?, higgsfield_video_model=?, selected_model=?, selected_provider=?, stories_created=?, updated_at=?
                 WHERE user_id=?
-            """, (user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, user_id))
+            """, (user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, user_id))
         else:
             cursor.execute("""
-                INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, selected_model, selected_provider, stories_created, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (user_id, user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, now))
+                INSERT INTO users (user_id, username, credits, tier, custom_gemini_key, custom_openai_key, custom_claude_key, custom_higgsfield_key, higgsfield_mode, higgsfield_image_model, higgsfield_video_model, selected_model, selected_provider, stories_created, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (user_id, user.get("username"), user["credits"], user.get("tier"), user.get("custom_gemini_key"), user.get("custom_openai_key"), user.get("custom_claude_key"), user.get("custom_higgsfield_key"), user.get("higgsfield_mode"), user.get("higgsfield_image_model"), user.get("higgsfield_video_model"), user.get("selected_model"), user.get("selected_provider", "gemini"), user.get("stories_created", 0), now, now))
         conn.commit()
         conn.close()
         return user
@@ -679,11 +726,12 @@ def add_credits(user_id: int, amount: int) -> bool:
 def update_user_key(user_id: int, api_key: str):
     update_user_custom_keys(user_id, gemini_key=api_key)
 
-def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: str = None, claude_key: str = None):
+def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: str = None, claude_key: str = None, higgsfield_key: str = None):
     now = datetime.utcnow().isoformat()
     clean_gem = gemini_key.strip() if (gemini_key is not None and gemini_key.strip()) else None
     clean_gpt = openai_key.strip() if (openai_key is not None and openai_key.strip()) else None
     clean_claude = claude_key.strip() if (claude_key is not None and claude_key.strip()) else None
+    clean_hf = higgsfield_key.strip() if (higgsfield_key is not None and higgsfield_key.strip()) else None
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -698,6 +746,9 @@ def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: st
     if claude_key is not None:
         updates.append("custom_claude_key = ?")
         params.append(clean_claude)
+    if higgsfield_key is not None:
+        updates.append("custom_higgsfield_key = ?")
+        params.append(clean_hf)
     updates.append("updated_at = ?")
     params.append(now)
     params.append(user_id)
@@ -724,6 +775,8 @@ def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: st
             ext_patch["custom_openai_key"] = clean_gpt or ""
         if claude_key is not None:
             ext_patch["custom_claude_key"] = clean_claude or ""
+        if higgsfield_key is not None:
+            ext_patch["custom_higgsfield_key"] = clean_hf or ""
 
         if ext_patch:
             ext_patch["byok_updated_at"] = now
@@ -738,6 +791,54 @@ def update_user_custom_keys(user_id: int, gemini_key: str = None, openai_key: st
                 supabase_client.table("wp_studio_users").update(col_update).eq("user_id", user_id).execute()
             except Exception:
                 pass
+
+
+def update_user_higgsfield_prefs(
+    user_id: int,
+    mode: str = None,
+    image_model: str = None,
+    video_model: str = None,
+):
+    now = datetime.utcnow().isoformat()
+    updates = []
+    params = []
+    ext_patch = {}
+
+    if mode is not None:
+        norm_mode = str(mode).strip().lower()
+        if norm_mode not in ("auto", "extension", "api"):
+            norm_mode = "auto"
+        updates.append("higgsfield_mode = ?")
+        params.append(norm_mode)
+        ext_patch["higgsfield_mode"] = norm_mode
+
+    if image_model is not None and str(image_model).strip():
+        clean_img = str(image_model).strip().lstrip("/")[:120]
+        updates.append("higgsfield_image_model = ?")
+        params.append(clean_img)
+        ext_patch["higgsfield_image_model"] = clean_img
+
+    if video_model is not None and str(video_model).strip():
+        clean_vid = str(video_model).strip().lstrip("/")[:120]
+        updates.append("higgsfield_video_model = ?")
+        params.append(clean_vid)
+        ext_patch["higgsfield_video_model"] = clean_vid
+
+    if not updates:
+        return
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    updates.append("updated_at = ?")
+    params.append(now)
+    params.append(user_id)
+    cursor.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", tuple(params))
+    conn.commit()
+    conn.close()
+
+    if supabase_client and ext_patch:
+        ext_patch["byok_updated_at"] = now
+        _save_user_cloud_byok(user_id, ext_patch)
 
 
 def update_user_model(user_id: int, model_name: str, provider: str = None):

@@ -136,6 +136,7 @@ def _build_bot_user_keys(user: dict) -> dict:
         "custom_gemini_key": user.get("custom_gemini_key"),
         "custom_openai_key": user.get("custom_openai_key"),
         "custom_claude_key": user.get("custom_claude_key"),
+        "custom_higgsfield_key": user.get("custom_higgsfield_key"),
         "is_admin": database.is_admin(uid) if uid else False,
     }
 
@@ -148,6 +149,8 @@ def _describe_byok_status(user: dict) -> str:
         parts.append("Claude")
     if user.get("custom_openai_key"):
         parts.append("OpenAI")
+    if user.get("custom_higgsfield_key"):
+        parts.append("Higgsfield")
     return f"🟢 Personal Key ({', '.join(parts)})" if parts else "🟡 Standard Platform Pool"
 
 
@@ -173,7 +176,7 @@ def _effective_credit_cost(user: dict, base_cost: int) -> int:
 
 
 def get_main_keyboard(user):
-    has_key = any(bool(user.get(k)) for k in ("custom_gemini_key", "custom_claude_key", "custom_openai_key"))
+    has_key = any(bool(user.get(k)) for k in ("custom_gemini_key", "custom_claude_key", "custom_openai_key", "custom_higgsfield_key"))
     key_indicator = "🔑 BYOK: Active" if has_key else "⚡ Platform Pool Key"
     user_id = user.get("id") or user.get("user_id")
     
@@ -2515,19 +2518,28 @@ async def main():
             gem_on = "🟢 Connected" if user.get("custom_gemini_key") else "⚪ Platform Pool"
             cld_on = "🟢 Connected" if user.get("custom_claude_key") else "🔴 Not Set"
             oai_on = "🟢 Connected" if user.get("custom_openai_key") else "⚪ Not Set"
+            hf_on = "🟢 Connected" if user.get("custom_higgsfield_key") else "⚪ Not Set"
+            hf_mode = str(user.get("higgsfield_mode") or "auto").lower()
+            hf_mode_label = {"auto": "Both (Smart Auto)", "extension": "Chrome Extension Tab", "api": "Official API"}.get(hf_mode, "Both (Smart Auto)")
             text = (
                 "🔑 **BYOK (Bring Your Own API Keys)**\n\n"
-                "Connect your personal API keys (saved permanently to your cloud profile):\n\n"
+                "Connect your personal API keys (synced across Bot, Mini App & Web Studio):\n\n"
                 f"• **Google Gemini:** {gem_on}\n"
                 f"• **Anthropic Claude:** {cld_on}\n"
-                f"• **OpenAI ChatGPT:** {oai_on}\n\n"
+                f"• **OpenAI ChatGPT:** {oai_on}\n"
+                f"• **Higgsfield AI:** {hf_on} (Mode: `{hf_mode_label}`)\n\n"
                 "Commands also work anytime:\n"
-                "`/setclaude sk-ant-...` · `/setkey YOUR_KEY` · `/setopenai sk-...`\n\n"
-                "Tap a button below to add or remove a key:"
+                "`/setclaude sk-ant-...` · `/setkey YOUR_KEY` · `/setopenai sk-...` · `/sethiggsfield ID:SECRET`\n\n"
+                "Tap a button below to add, remove, or switch Higgsfield mode:"
             )
             buttons = [
                 [Button.inline("🟣 Set Claude Key", b"byok_set_claude"), Button.inline("🟢 Set Gemini Key", b"byok_set_gemini")],
-                [Button.inline("🤖 Set OpenAI Key", b"byok_set_openai")],
+                [Button.inline("🤖 Set OpenAI Key", b"byok_set_openai"), Button.inline("🎬 Set Higgsfield Key", b"byok_set_higgsfield")],
+                [
+                    Button.inline(("✓ " if hf_mode == "auto" else "") + "HF: Auto", b"hf_mode_auto"),
+                    Button.inline(("✓ " if hf_mode == "extension" else "") + "HF: Ext", b"hf_mode_extension"),
+                    Button.inline(("✓ " if hf_mode == "api" else "") + "HF: API", b"hf_mode_api"),
+                ],
             ]
             rm_row = []
             if user.get("custom_claude_key"):
@@ -2536,12 +2548,25 @@ async def main():
                 rm_row.append(Button.inline("🗑️ Clear Gemini", b"remove_key"))
             if user.get("custom_openai_key"):
                 rm_row.append(Button.inline("🗑️ Clear OpenAI", b"remove_openai_key"))
+            if user.get("custom_higgsfield_key"):
+                rm_row.append(Button.inline("🗑️ Clear Higgsfield", b"remove_higgsfield_key"))
             if rm_row:
                 buttons.append(rm_row)
             buttons.append([Button.inline("🧠 Change AI Model", b"menu_models"), Button.inline("🔙 Main Menu", b"menu_main")])
             await event.edit(text, buttons=buttons)
 
-        elif data in ("byok_set_claude", "byok_set_gemini", "byok_set_openai"):
+        elif data in ("hf_mode_auto", "hf_mode_extension", "hf_mode_api"):
+            new_hf_mode = data.replace("hf_mode_", "")
+            database.update_user_higgsfield_prefs(user_id, mode=new_hf_mode)
+            user["higgsfield_mode"] = new_hf_mode
+            mode_label = {"auto": "Both (Smart Auto)", "extension": "Chrome Extension Tab", "api": "Official Higgsfield API"}.get(new_hf_mode, new_hf_mode)
+            await event.answer(f"Higgsfield Mode set to: {mode_label}", alert=True)
+            await event.edit(
+                f"🎬 **Higgsfield Mode Updated & Synced!**\n\nActive Mode: `{mode_label}`\nSynced automatically with WP Studio Website & PilotCraft.",
+                buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
+            )
+
+        elif data in ("byok_set_claude", "byok_set_gemini", "byok_set_openai", "byok_set_higgsfield"):
             settings = database.get_system_settings()
             byok_enabled = settings.get("byok_enabled", "1")
             if (byok_enabled == "0" or byok_enabled == 0) and not database.is_admin(user_id):
@@ -2553,11 +2578,12 @@ async def main():
                 "claude": ("Anthropic Claude", "sk-ant-..."),
                 "gemini": ("Google Gemini", "AIza..."),
                 "openai": ("OpenAI ChatGPT", "sk-..."),
+                "higgsfield": ("Higgsfield AI", "key_id:key_secret"),
             }
             label, example = hints.get(prov_key, ("AI", "YOUR_KEY"))
             await event.edit(
                 f"🔑 **Paste Your {label} API Key**\n\n"
-                f"Reply to this chat with your key (starts with `{example}`). It will be saved immediately to your cloud profile.",
+                f"Reply to this chat with your key (format: `{example}`). It will be saved immediately to your cloud profile.",
                 buttons=[[Button.inline("❌ Cancel", b"menu_byok")]],
             )
 
@@ -2585,6 +2611,15 @@ async def main():
             await event.answer("OpenAI API key removed.", alert=True)
             await event.edit(
                 "🔑 **OpenAI API key removed.**",
+                buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
+            )
+
+        elif data == "remove_higgsfield_key":
+            database.update_user_custom_keys(user_id, higgsfield_key="")
+            user["custom_higgsfield_key"] = None
+            await event.answer("Higgsfield API key removed.", alert=True)
+            await event.edit(
+                "🔑 **Higgsfield API key removed.**",
                 buttons=[[Button.inline("🔑 Back to Keys", b"menu_byok"), Button.inline("🔙 Main Menu", b"menu_main")]]
             )
 
@@ -2939,6 +2974,8 @@ async def main():
                 provider = "claude"
             elif key.startswith("sk-"):
                 provider = "openai"
+            elif ":" in key and " " not in key:
+                provider = "higgsfield"
             else:
                 provider = "gemini"
 
@@ -2948,6 +2985,9 @@ async def main():
         elif provider == "openai":
             database.update_user_custom_keys(user_id, openai_key=key)
             label = "OpenAI ChatGPT"
+        elif provider == "higgsfield":
+            database.update_user_custom_keys(user_id, higgsfield_key=key)
+            label = "Higgsfield AI"
         else:
             database.update_user_custom_keys(user_id, gemini_key=key)
             label = "Google Gemini"
@@ -2987,6 +3027,14 @@ async def main():
             await event.respond("⚠️ **Usage:** `/setopenai sk-your-key-here`")
             return
         await _save_detected_key(event, event.sender_id, key, forced_provider="openai")
+
+    @client.on(events.NewMessage(pattern=r"^/sethiggsfield(?:\s+(.+))?"))
+    async def sethiggsfield_handler(event):
+        key = event.pattern_match.group(1)
+        if not key or not key.strip():
+            await event.respond("⚠️ **Usage:** `/sethiggsfield KEY_ID:KEY_SECRET`")
+            return
+        await _save_detected_key(event, event.sender_id, key, forced_provider="higgsfield")
 
     @client.on(events.NewMessage(pattern=r"^/admin$"))
     async def admin_handler(event):

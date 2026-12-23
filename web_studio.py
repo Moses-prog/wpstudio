@@ -670,6 +670,11 @@ def api_user_info():
             "custom_openai_key_preview": _mask_api_key(user.get("custom_openai_key")),
             "has_custom_claude_key": bool(user.get("custom_claude_key")),
             "custom_claude_key_preview": _mask_api_key(user.get("custom_claude_key")),
+            "has_custom_higgsfield_key": bool(user.get("custom_higgsfield_key")),
+            "custom_higgsfield_key_preview": _mask_api_key(user.get("custom_higgsfield_key")),
+            "higgsfield_mode": user.get("higgsfield_mode", "auto"),
+            "higgsfield_image_model": user.get("higgsfield_image_model", "higgsfield-ai/soul/v2/standard"),
+            "higgsfield_video_model": user.get("higgsfield_video_model", "higgsfield-ai/dop/standard"),
             "selected_model": user.get("selected_model", sys_settings.get("default_model", ai_engine.DEFAULT_MODEL)),
             "selected_provider": user.get("selected_provider", "gemini"),
             "stories_created": user.get("stories_created", 0),
@@ -720,13 +725,14 @@ def api_update_settings():
     sys_settings = database.get_system_settings()
 
     byok_allowed = (sys_settings.get("byok_enabled") == "1" or database.is_admin(user_id))
-    has_key_updates = any(k in data for k in ["custom_gemini_key", "custom_openai_key", "custom_claude_key"])
+    has_key_updates = any(k in data for k in ["custom_gemini_key", "custom_openai_key", "custom_claude_key", "custom_higgsfield_key"])
 
     if has_key_updates:
         gemini_k = data.get("custom_gemini_key")
         openai_k = data.get("custom_openai_key")
         claude_k = data.get("custom_claude_key")
-        if not byok_allowed and any(str(k or "").strip() for k in [gemini_k, openai_k, claude_k] if k is not None):
+        higgsfield_k = data.get("custom_higgsfield_key")
+        if not byok_allowed and any(str(k or "").strip() for k in [gemini_k, openai_k, claude_k, higgsfield_k] if k is not None):
             return jsonify({
                 "success": False,
                 "error": "BYOK Locked: Custom API keys are currently disabled by the studio administrator."
@@ -735,9 +741,19 @@ def api_update_settings():
             user_id,
             gemini_key=str(gemini_k).strip() if gemini_k is not None else None,
             openai_key=str(openai_k).strip() if openai_k is not None else None,
-            claude_key=str(claude_k).strip() if claude_k is not None else None
+            claude_key=str(claude_k).strip() if claude_k is not None else None,
+            higgsfield_key=str(higgsfield_k).strip() if higgsfield_k is not None else None,
         )
         # Re-read user with newly saved keys before validating model/provider availability
+        user = database.get_user(user_id)
+
+    if any(k in data for k in ["higgsfield_mode", "higgsfield_image_model", "higgsfield_video_model"]):
+        database.update_user_higgsfield_prefs(
+            user_id,
+            mode=data.get("higgsfield_mode"),
+            image_model=data.get("higgsfield_image_model"),
+            video_model=data.get("higgsfield_video_model"),
+        )
         user = database.get_user(user_id)
 
     if "selected_model" in data or "selected_provider" in data:
@@ -774,6 +790,11 @@ def api_update_settings():
         "custom_openai_key_preview": _mask_api_key(refreshed.get("custom_openai_key")),
         "has_custom_claude_key": bool(refreshed.get("custom_claude_key")),
         "custom_claude_key_preview": _mask_api_key(refreshed.get("custom_claude_key")),
+        "has_custom_higgsfield_key": bool(refreshed.get("custom_higgsfield_key")),
+        "custom_higgsfield_key_preview": _mask_api_key(refreshed.get("custom_higgsfield_key")),
+        "higgsfield_mode": refreshed.get("higgsfield_mode", "auto"),
+        "higgsfield_image_model": refreshed.get("higgsfield_image_model", "higgsfield-ai/soul/v2/standard"),
+        "higgsfield_video_model": refreshed.get("higgsfield_video_model", "higgsfield-ai/dop/standard"),
         "providers": ai_engine.get_provider_availability(refreshed)
     })
 
@@ -937,6 +958,20 @@ def api_test_key():
                     except Exception:
                         err_msg = resp.text
                     return jsonify({"success": False, "error": f"Claude authentication failed: {err_msg}"}), 400
+
+        elif provider == "higgsfield":
+            if ":" not in key or len(key.split(":", 1)) != 2 or not key.split(":", 1)[0].strip() or not key.split(":", 1)[1].strip():
+                return jsonify({"success": False, "error": "Higgsfield key must use KEY_ID:KEY_SECRET format from open.higgsfield.ai."}), 400
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.get(
+                    "https://api.higgsfield.ai/requests/00000000-0000-0000-0000-000000000000/status",
+                    headers={"Authorization": f"Key {key}", "Accept": "application/json"},
+                )
+                if resp.status_code in (401, 403):
+                    return jsonify({"success": False, "error": "Higgsfield rejected this KEY_ID:KEY_SECRET."}), 400
+                if resp.status_code in (200, 400, 404, 422):
+                    return jsonify({"success": True, "message": "Higgsfield KEY_ID:KEY_SECRET authenticated successfully!"})
+                return jsonify({"success": False, "error": f"Higgsfield verification returned HTTP {resp.status_code}."}), 400
 
         else: # gemini
             from google import genai

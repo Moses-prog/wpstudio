@@ -4831,10 +4831,11 @@
                 <div class="form-label">Personal API Keys</div>
                 <div class="form-hint" id="settings-byok-hint">Add personal API keys to unlock additional models or run free of platform credits.</div>
 
-                <div style="display:flex; gap:6px; margin: 10px 0 12px; border-bottom: 1px solid var(--border-color); padding-bottom:8px;">
+                <div style="display:flex; flex-wrap:wrap; gap:6px; margin: 10px 0 12px; border-bottom: 1px solid var(--border-color); padding-bottom:8px;">
                     <button type="button" class="btn-sm-action active" id="tab-btn-byok-gemini" onclick="switchByokTab('gemini')">Google Gemini</button>
                     <button type="button" class="btn-sm-action" id="tab-btn-byok-openai" onclick="switchByokTab('openai')">ChatGPT</button>
                     <button type="button" class="btn-sm-action" id="tab-btn-byok-claude" onclick="switchByokTab('claude')">Claude</button>
+                    <button type="button" class="btn-sm-action" id="tab-btn-byok-higgsfield" onclick="switchByokTab('higgsfield')">Higgsfield</button>
                 </div>
 
                 <!-- 1. Gemini Pane -->
@@ -4894,6 +4895,35 @@
                         <button id="btn-clear-claude" class="btn-secondary" onclick="submitClearApiKey('claude')" style="padding:0 12px; display:none;">
                             Clear
                         </button>
+                    </div>
+                </div>
+
+                <!-- 4. Higgsfield Pane -->
+                <div id="pane-byok-higgsfield" style="display:none;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                        <span style="font-size:11px; font-weight:600; color:var(--text-main);">Higgsfield API Key (KEY_ID:KEY_SECRET)</span>
+                        <span id="chip-status-higgsfield" class="chip model" style="font-size:9px;">NOT SET</span>
+                    </div>
+                    <div class="form-hint" style="margin-bottom:8px;">Used by PilotCraft, Claude MCP &amp; Gemini MCP (`open.higgsfield.ai`). Synced two-way with WP Studio Website.</div>
+                    <input id="settings-higgsfield-key" type="password" class="form-input" placeholder="key_id:key_secret">
+                    <div style="display:flex; gap:8px; margin-top:8px;">
+                        <button id="btn-save-higgsfield" class="btn-submit" onclick="submitSaveApiKey('higgsfield')" style="margin-top:0; flex:1;">
+                            Save Higgsfield Key
+                        </button>
+                        <button id="btn-test-higgsfield" class="btn-secondary" onclick="submitTestApiKey('higgsfield')" style="padding:0 14px;">
+                            Test
+                        </button>
+                        <button id="btn-clear-higgsfield" class="btn-secondary" onclick="submitClearApiKey('higgsfield')" style="padding:0 12px; display:none;">
+                            Clear
+                        </button>
+                    </div>
+                    <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border-color);">
+                        <div style="font-size:11px; font-weight:600; color:var(--text-main); margin-bottom:4px;">Higgsfield Connection Mode (Web &amp; MCP)</div>
+                        <select id="settings-higgsfield-mode" class="form-input" onchange="submitUpdateHiggsfieldMode()">
+                            <option value="auto">Both / Smart Auto (Recommended)</option>
+                            <option value="extension">Chrome Extension Only (higgsfield.ai Tab)</option>
+                            <option value="api">Official Higgsfield API Only (BYOK)</option>
+                        </select>
                     </div>
                 </div>
             </div>
@@ -5910,6 +5940,22 @@
                     : 'sk-ant-...';
             }
             if (btnClrCld) btnClrCld.style.display = currentUser.has_custom_claude_key ? 'inline-block' : 'none';
+
+            const chipHf = document.getElementById('chip-status-higgsfield');
+            const hfInput = document.getElementById('settings-higgsfield-key');
+            const btnClrHf = document.getElementById('btn-clear-higgsfield');
+            const hfModeSel = document.getElementById('settings-higgsfield-mode');
+            if (chipHf) {
+                chipHf.innerText = currentUser.has_custom_higgsfield_key ? `SAVED (${currentUser.custom_higgsfield_key_preview || 'ACTIVE'})` : 'NOT SET';
+                chipHf.className = currentUser.has_custom_higgsfield_key ? 'chip ready' : 'chip model';
+            }
+            if (hfInput) {
+                hfInput.placeholder = currentUser.has_custom_higgsfield_key
+                    ? `Saved (${currentUser.custom_higgsfield_key_preview || 'key_id:...'}) — enter new key to replace`
+                    : 'key_id:key_secret';
+            }
+            if (btnClrHf) btnClrHf.style.display = currentUser.has_custom_higgsfield_key ? 'inline-block' : 'none';
+            if (hfModeSel) hfModeSel.value = currentUser.higgsfield_mode || 'auto';
 
             // Sync StoryCraft UI
             if (typeof updateStorycraftProviderUI === 'function') {
@@ -10850,7 +10896,7 @@
         let currentByokTab = 'gemini';
         function switchByokTab(tab) {
             currentByokTab = tab;
-            ['gemini', 'openai', 'claude'].forEach(t => {
+            ['gemini', 'openai', 'claude', 'higgsfield'].forEach(t => {
                 const btn = document.getElementById(`tab-btn-byok-${t}`);
                 const pane = document.getElementById(`pane-byok-${t}`);
                 if (btn) btn.className = `btn-sm-action ${t === tab ? 'active' : ''}`;
@@ -10881,6 +10927,14 @@
                     return;
                 }
                 payload.custom_claude_key = key;
+            } else if (provider === 'higgsfield') {
+                inputEl = document.getElementById('settings-higgsfield-key');
+                const key = (inputEl?.value || '').trim();
+                if (!key) {
+                    showToast('Paste your Higgsfield KEY_ID:KEY_SECRET first (or tap Clear to remove).', false);
+                    return;
+                }
+                payload.custom_higgsfield_key = key;
             }
 
             try {
@@ -10897,6 +10951,9 @@
                     currentUser.custom_openai_key_preview = d.custom_openai_key_preview;
                     currentUser.has_custom_claude_key = d.has_custom_claude_key;
                     currentUser.custom_claude_key_preview = d.custom_claude_key_preview;
+                    currentUser.has_custom_higgsfield_key = d.has_custom_higgsfield_key;
+                    currentUser.custom_higgsfield_key_preview = d.custom_higgsfield_key_preview;
+                    currentUser.higgsfield_mode = d.higgsfield_mode || currentUser.higgsfield_mode;
                     if (d.providers && studioMeta) {
                         studioMeta.providers = d.providers;
                     }
@@ -10916,6 +10973,7 @@
             if (provider === 'gemini') payload.custom_gemini_key = '';
             else if (provider === 'openai') payload.custom_openai_key = '';
             else if (provider === 'claude') payload.custom_claude_key = '';
+            else if (provider === 'higgsfield') payload.custom_higgsfield_key = '';
             else return;
 
             try {
@@ -10932,6 +10990,8 @@
                     currentUser.custom_openai_key_preview = d.custom_openai_key_preview;
                     currentUser.has_custom_claude_key = d.has_custom_claude_key;
                     currentUser.custom_claude_key_preview = d.custom_claude_key_preview;
+                    currentUser.has_custom_higgsfield_key = d.has_custom_higgsfield_key;
+                    currentUser.custom_higgsfield_key_preview = d.custom_higgsfield_key_preview;
                     if (d.providers && studioMeta) studioMeta.providers = d.providers;
                     renderDashboard();
                     showToast(`${provider.toUpperCase()} key removed.`);
@@ -10943,6 +11003,28 @@
             }
         }
 
+        async function submitUpdateHiggsfieldMode() {
+            const sel = document.getElementById('settings-higgsfield-mode');
+            const mode = sel ? sel.value : 'auto';
+            try {
+                const res = await fetch('/api/update_settings', {
+                    method: 'POST',
+                    headers: getHeaders(),
+                    body: JSON.stringify({ higgsfield_mode: mode })
+                });
+                const d = await res.json();
+                if (d.success) {
+                    currentUser.higgsfield_mode = d.higgsfield_mode || mode;
+                    renderDashboard();
+                    showToast(`Higgsfield mode saved & synced (${currentUser.higgsfield_mode}).`);
+                } else {
+                    showToast(d.error || 'Error saving Higgsfield mode', false);
+                }
+            } catch (err) {
+                showToast('Error saving Higgsfield mode', false);
+            }
+        }
+
         async function submitTestApiKey(provider = 'gemini') {
             let key = '';
             if (provider === 'gemini') {
@@ -10951,6 +11033,8 @@
                 key = (document.getElementById('settings-openai-key')?.value || '').trim();
             } else if (provider === 'claude') {
                 key = (document.getElementById('settings-claude-key')?.value || '').trim();
+            } else if (provider === 'higgsfield') {
+                key = (document.getElementById('settings-higgsfield-key')?.value || '').trim();
             }
 
             if (!key) {
